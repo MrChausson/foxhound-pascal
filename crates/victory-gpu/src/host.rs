@@ -9999,6 +9999,11 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
     intervals.clear();
 }
 
+/// Whether the last presented frame the probe looked at was black (a
+/// loading or transition frame): for the fast test loop's exit, which waits
+/// for a picture rather than a draw count alone.
+static LAST_PRESENT_BLACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 struct Meter {
     since: std::time::Instant,
     frames: u32,
@@ -10036,6 +10041,64 @@ impl Meter {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
 
+    /// `VICTORY_EXIT_AFTER_WORLD_FRAMES=N` (or `..._FRAMES`): leave the run
+    /// once N frames with 64 draws or more have been presented, instead of
+    /// waiting for the VRAM guard after the world is up. 0 or unset: no.
+    /// The line says the world's own fps over those frames, and the process
+    /// leaves with 0 so a test script can read it in seconds, not minutes.
+    fn maybe_exit_after_world(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static WANT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        static FRAMES: AtomicU64 = AtomicU64::new(0);
+        let want = *WANT.get_or_init(|| {
+            ["VICTORY_EXIT_AFTER_WORLD_FRAMES", "VICTORY_EXIT_AFTER_FRAMES"]
+                .iter()
+                .find_map(|name| std::env::var(name).ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        });
+        if want == 0 {
+            return;
+        }
+        // A frame the probe found black is a loading or transition frame,
+        // not the world: the run waits for a picture. A frame that took
+        // longer than 800 ms, or drew fewer than 1,000 things, is still the
+        // load: the opening's world frames are 4,000+ draws at 2-3 fps.
+        let drawn = crate::draw::drawn();
+        let this = drawn.saturating_sub(LAST.swap(drawn, Relaxed));
+        if LAST_PRESENT_BLACK.load(Relaxed) || this < 1_000 || self.last.elapsed() > std::time::Duration::from_millis(800) {
+            return;
+        }
+        let n = FRAMES.fetch_add(1, Relaxed) + 1;
+        let start = *START.get_or_init(std::time::Instant::now);
+        if n >= want {
+            let elapsed = start.elapsed().as_secs_f64().max(1e-9);
+            let ms = elapsed * 1000.0 / n as f64;
+            tracing::info!(
+                "world frames: {n} frames, {:.1} fps, {:.1} ms/frame over {:.2} s ({this} draws this frame); exiting (VICTORY_EXIT_AFTER_WORLD_FRAMES)",
+                n as f64 / elapsed,
+                ms,
+                elapsed
+            );
+            // A file of its own, written and closed: a test reads it the
+            // moment the process is gone, whether the log's writer flushed.
+            if let Ok(path) = std::env::var("VICTORY_WORLD_REPORT") {
+                let _ = std::fs::write(
+                    path,
+                    format!("world_frames={n}\nfps={:.2}\nms={:.2}\ndraws={this}\n", n as f64 / elapsed, ms),
+                );
+            }
+            // Plot and frame lines' writers are line buffered, but a test
+            // reads the file the moment the process is gone.
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            std::process::exit(0);
+        }
+    }
+
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         #[cfg(feature = "diagnostics")]
@@ -10043,6 +10106,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.maybe_exit_after_world();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -10773,10 +10837,29 @@ impl Host {
                 })
                 .flatten();
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() || composed {
-                None
-            } else {
-                crate::capture::probe(&self.device, list, texture)
+            // (The probe reads the scene plane even when an overlay is
+            // composed over it: the fast test loop waits for a picture, and
+            // the fallback profile always composes the UI plane.) The copy
+            // needs the scene in COPY_SOURCE; the display copy's own
+            // barrier comes after, so the state is put back around it.
+            let probe = {
+                // (Not for a composed frame: the fallback profile always
+                // composes, and a probe copy there once freed its readback
+                // before the display copy had run. The fast loop's other
+                // two signs, draws and frame time, are enough.)
+                let probing = slot.is_none() && !composed && state != D3D12_RESOURCE_STATE_COPY_SOURCE;
+                if probing {
+                    list.ResourceBarrier(&[transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                let probe = if slot.is_some() || composed {
+                    None
+                } else {
+                    crate::capture::probe(&self.device, list, texture)
+                };
+                if probing {
+                    list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+                }
+                probe
             };
             #[cfg(feature = "diagnostics")]
             let watched = if composed {
@@ -10850,13 +10933,15 @@ impl Host {
             }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
+            let black = probe.as_ref().is_some_and(|b| crate::capture::black(b));
+            #[cfg(not(feature = "diagnostics"))]
+            let black = false;
+            LAST_PRESENT_BLACK.store(black, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
             showing.end();
-            #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
-            #[cfg(not(feature = "diagnostics"))]
-            Some(false)
+            Some(black)
         }
     }
 

@@ -748,7 +748,10 @@ pub(crate) fn probe(
 ) -> Option<ID3D12Resource> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
+    // 8-bit colour, and the linear formats the fallback's display composite
+    // reads: a probe byte of a half float is 0 for black and its high byte
+    // is far above 8 for any visible colour.
+    if !matches!(d.Format.0, 2 | 10 | 26 | 27..=29 | 87 | 90 | 91) {
         return None;
     }
     let desc = D3D12_RESOURCE_DESC {

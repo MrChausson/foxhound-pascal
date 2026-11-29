@@ -140,9 +140,24 @@ export VICTORY_MESH_BYTES_MB="${VICTORY_MESH_BYTES_MB:-2}"
 export VICTORY_TEXTURE_BUDGET_MB="${VICTORY_TEXTURE_BUDGET_MB:-256}"
 export VICTORY_VRAM_KILL_MB="${VICTORY_VRAM_KILL_MB:-9000}"
 export VICTORY_KEYS_FILE="$keys_win"
-export VICTORY_CAPTURE="$cap_win"
-export VICTORY_CAPTURE_WORLD="${VICTORY_CAPTURE_WORLD:-1}"
+# `VICTORY_CAPTURE=none` keeps a measurement run from writing frames: the
+# fast loop tests behaviour and numbers, not the picture.
+if [ "${VICTORY_CAPTURE:-}" = "none" ]; then
+    unset VICTORY_CAPTURE VICTORY_CAPTURE_WORLD
+else
+    export VICTORY_CAPTURE="${VICTORY_CAPTURE:-$cap_win}"
+    export VICTORY_CAPTURE_WORLD="${VICTORY_CAPTURE_WORLD:-1}"
+fi
 # Dense captures: one every second of a 30 fps run, for about five minutes.
+
+# `VICTORY_MODE=warm`: make the host pipelines the book recorded ahead of a
+# run, in the same prefix and with the same paths, then leave. A compiler
+# that dies costs one pipeline here, not the title.
+if [ "${VICTORY_MODE:-}" = "warm" ]; then
+    gamescope --backend headless -W 1280 -H 720 -w 1280 -h 720 -r 30 -- \
+        umu-run 'Z:\run\media\faster\gta6\victory\victory.exe' warm --used --jobs "${VICTORY_WARM_JOBS:-8}" || true
+    exit 0
+fi
 
 # Run through cmd.exe so the title's log is written inside the prefix where
 # it can be read from the host, instead of being swallowed by gamescope.

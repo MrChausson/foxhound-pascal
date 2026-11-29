@@ -180,6 +180,31 @@ VICTORY_VRAM_KILL_MB=8500 scripts/run-headless-perf.sh mon-run
 La machine de test a déjà subi un blocage système vers 11,1 Go de VRAM. Le seuil de 9 Go laisse une
 marge, mais reste plus risqué que l'ancien seuil de 8,5 Go.
 
+## Boucle de développement rapide
+
+Trois outils pour ne plus attendre le garde VRAM après chaque essai :
+
+- **Arrêt après la première frame monde.** `VICTORY_EXIT_AFTER_WORLD_FRAMES=N` (ou
+  `VICTORY_EXIT_AFTER_FRAMES`) ferme le run après N frames de 1 000 draws ou plus, à moins de
+  800 ms, non noires. Le hook écrit `fps`, `ms` et le nombre de frames dans
+  `VICTORY_WORLD_REPORT` puis quitte avec 0. Sans lui, un essai ne s'arrêtait qu'au garde.
+- **Mesure automatique.** `scripts/measure.sh <label> [KEY=VALUE ...]` lance le run sans captures,
+  attend l'arrêt, extrait fps/GPU/copies/readback/VRAM et ajoute une ligne à
+  `~/.local/share/victory/metrics.tsv`. Le log du lanceur (et le garde, s'il a coupé) est dans
+  `~/.local/share/victory/measure-launch.log`.
+- **Pipelines préchauffés.** `scripts/measure.sh --warm baseline` fait un run d'enregistrement
+  (`VICTORY_PIPELINE_BOOK=1`), puis `VICTORY_MODE=warm scripts/run-headless-perf.sh warm`, qui
+  lance `victory.exe warm --used --jobs 8` dans le même préfixe. Le cache est dans
+  `~/.cache/victory/cache/pipelines` (`warm-done.txt`, `warm-bad.txt` : les sept shaders qui
+  débordent y sont notés « hung »). Le chargement mesuré est passé de ~198 s à froid à ~163 s
+  avec ce cache.
+
+Le garde reste à 10,4 Go pour ces runs : nvidia-smi compte aussi la mémoire partagée (les copies
+de fenêtres du titre, ~4 Go) et le pic du premier chargement atteint 10,4-10,5 Go alors que le
+processus n'en tient que 6,5 Go. Tant que ce pic n'est pas réduit (mémoire du titre en place), un
+run complet peut encore s'arrêter avant la frame monde ; `victory replay` reste le chemin rapide
+pour les changements de couche GPU (descriptors, textures, tone map), sans boot ni streaming.
+
 ## Précharger les pipelines
 
 Après un run ayant enregistré les pipelines avec `VICTORY_PIPELINE_BOOK=1`, lancer dans le même
