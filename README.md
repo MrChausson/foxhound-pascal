@@ -228,10 +228,13 @@ et le garde VRAM arrête encore les runs après quelques frames stables.
 
 ## Pistes prioritaires
 
-1. **Mémoire du titre en place** : les 3,5 Go de fenêtres refusées par `committed_whole` sont des
-   vues éparpillées (plusieurs régions) ou des pages non commitées. Résoudre l'adresse console vers
-   `(section, offset)` dans `xmem`, mapper une vue à nous et ouvrir un heap dessus supprimerait les
-   copies, les readbacks et les lectures PCIe d'un coup. C'est le levier vers 30 fps.
+1. **Mémoire du titre en place** : 411 à 476 des fenêtres refusées (run own26) sont une seule
+   fenêtre de 4 Mo posée sur des dizaines de régions `MEM_MAPPED` de 64 Kio, chacune commitée et
+   accessible en écriture ; 91 à 113 ne sont pas commitées. Un seul buffer D3D12 ne peut pas couvrir
+   des pages éparpillées, et les tile mappings dans un heap ouvert sur la mémoire du titre sont
+   refusés par le pilote (ils retirent le device). Deux voies : faire allouer par `xmem` les fenêtres
+   du page pool de façon contiguë (une section, indices consécutifs), ou garder les copies et les
+   accélérer (copies GPU par runs de 64 Kio, sans memcpy CPU ni garde). C'est le levier vers 30 fps.
 2. **Déborder la pile vkd3d** : identifier si la récursion est dans `victory-shader` ou dans le
    compilateur DXIL de vkd3d-proton, puis aplatir le DXIL émis ou corriger la récursion. Cela
    restaurerait l'upscaler interne et les effets manquants.
