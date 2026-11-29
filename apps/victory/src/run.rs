@@ -326,6 +326,9 @@ pub fn run(
             victory_loader::engine::apply_asked(image.base(), size);
             victory_loader::resolution::apply_asked(image.base(), size);
         }
+        // Layer 1 (`VICTORY_LAYER_DESCRIPTORS=1|check`): the title's descriptor
+        // flush tells the layer's heap sync which records it wrote.
+        crate::descriptor_hook::install(image.base(), size);
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given

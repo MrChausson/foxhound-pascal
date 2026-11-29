@@ -12,6 +12,10 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+/// The descriptor notification map: the public side is [`notify::enable`], [`notify::written_at`]
+/// and [`notify::split`]; the title-specific hook (`victory-loader/src/descriptor_hook.rs`) calls them.
+pub mod notify;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -118,6 +122,10 @@ pub(crate) struct Heap {
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
     written: Option<crate::watch::Tracked>,
+    /// Layer 1 (`VICTORY_LAYER_DESCRIPTORS`): the records the title's
+    /// writers told us they wrote.
+    #[cfg(windows)]
+    notes: Option<&'static notify::Notes>,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -574,9 +582,7 @@ pub(crate) fn sync_heaps() {
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
-        let (Some(Some(host)), Some(written), Some(step)) =
-            (heap.host.get(), &heap.written, increment(heap.desc.kind))
-        else {
+        let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
             continue;
         };
         let step = u64::from(step);
@@ -602,9 +608,24 @@ pub(crate) fn sync_heaps() {
         kinds[4] += before.len() as u64 - of_tables;
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
-        let began = std::time::Instant::now();
-        let taken = written.take(start as usize, end as usize);
-        spent[0] += since(began);
+        // With layer 1 (`VICTORY_LAYER_DESCRIPTORS=1`) the title's writers
+        // told us the records; no page watch is kept for this heap. The
+        // records are turned into the pages the compare reads; records on
+        // one page are one read. `check`: the watch stays and its pages are
+        // used, while the notifications are counted for the comparison.
+        let taken = if notify::on() {
+            let records = heap.notes.map(|n| n.hook.take()).unwrap_or_default();
+            notify::took(records.len());
+            notify::page_ranges(&records, start as usize, step as usize, crate::watch::PAGE)
+        } else {
+            let Some(written) = &heap.written else {
+                continue;
+            };
+            let began = std::time::Instant::now();
+            let taken = written.take(start as usize, end as usize);
+            spent[0] += since(began);
+            taken
+        };
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
             let mut page = range_from & !(crate::watch::PAGE - 1);
@@ -880,6 +901,7 @@ pub(crate) fn sync_line(frames: f64) {
         );
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    notify::line(frames, micros as f64 / 1000.0 / frames);
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -1115,6 +1137,10 @@ pub(crate) fn constant_slots(
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.notes.is_some() {
+            notify::unregister(self.start as usize);
+        }
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
@@ -2084,6 +2110,11 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    #[cfg(windows)]
+    let step = increment(desc.kind).unwrap_or(32);
+    #[cfg(windows)]
+    let notes = (placed && visible && notify::active())
+        .then(|| notify::Notes::leak(start as usize, step as usize, desc.count as usize));
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -2094,15 +2125,23 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]
-        written: (placed && visible)
+        written: (placed && visible && !notify::on())
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
+        #[cfg(windows)]
+        notes,
     });
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        if let Some(notes) = heap.notes {
+            notify::register(start as usize, (start + size) as usize, notes);
+            if notify::on() {
+                notify::UNWATCHED_PAGES.fetch_add(size / 4096, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
     #[cfg(not(windows))]
     let _ = visible;
@@ -2485,6 +2524,7 @@ mod audit_regressions {
                 host: Default::default(),
                 pending: Default::default(),
                 written: None,
+                notes: None,
             });
             SHADER_HEAPS.write().unwrap().push((
                 start,
