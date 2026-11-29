@@ -204,14 +204,21 @@ fn say() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let why: Vec<u64> = REFUSED.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
+        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} not committed whole \
+         (of them {} not committed, {} not private or mapped, {} not read-write, {} not one region, {} query failed), \
          {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
         s[0],
         s[1] >> 20,
         s[2],
         s[3] >> 20,
         s[4],
+        why[1],
+        why[2],
+        why[3],
+        why[4],
+        why[5],
         s[5],
         s[6],
         s[7]
@@ -660,12 +667,40 @@ pub(crate) fn committed_whole(at: usize, len: usize) -> bool {
     let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
-    n != 0
-        && info.State == mem::MEM_COMMIT
-        && matches!(info.Type, mem::MEM_PRIVATE | mem::MEM_MAPPED)
-        && info.Protect == mem::PAGE_READWRITE
-        && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
+    let whole = (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len);
+    let reason = if n == 0 {
+        5
+    } else if info.State != mem::MEM_COMMIT {
+        1
+    } else if !matches!(info.Type, mem::MEM_PRIVATE | mem::MEM_MAPPED) {
+        2
+    } else if info.Protect != mem::PAGE_READWRITE {
+        3
+    } else if !whole {
+        4
+    } else {
+        REFUSED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    };
+    let seen = REFUSED[reason].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 4 {
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            len,
+            state = format_args!("{:#x}", info.State),
+            kind = format_args!("{:#x}", info.Type),
+            protect = format_args!("{:#x}", info.Protect),
+            region = format_args!("{:#x}", info.RegionSize),
+            reason,
+            "in place refused: 1 not committed, 2 not private or mapped, 3 not read-write, 4 not one region, 5 query failed"
+        );
+    }
+    false
 }
+
+/// Why [`committed_whole`] said no, since the start: placed, then 1 to 5
+/// for the reasons it names. For the memory line.
+pub(crate) static REFUSED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 fn hr<T>(result: &windows::core::Result<T>) -> String {
     match result {
