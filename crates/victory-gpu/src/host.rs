@@ -10064,31 +10064,43 @@ impl Meter {
         }
         // A frame the probe found black is a loading or transition frame,
         // not the world: the run waits for a picture. A frame that took
-        // longer than 800 ms, or drew fewer than 1,000 things, is still the
-        // load: the opening's world frames are 4,000+ draws at 2-3 fps.
+        // longer than 800 ms, or drew fewer than VICTORY_WORLD_MIN_DRAWS
+        // things (3,000 by default), is still the load: the opening's
+        // world frames are 4,000+ draws at 2-3 fps, its loading peaks
+        // 1,600-2,600.
+        static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let min = *MIN.get_or_init(|| {
+            std::env::var("VICTORY_WORLD_MIN_DRAWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3_000)
+        });
         let drawn = crate::draw::drawn();
         let this = drawn.saturating_sub(LAST.swap(drawn, Relaxed));
-        if LAST_PRESENT_BLACK.load(Relaxed) || this < 1_000 || self.last.elapsed() > std::time::Duration::from_millis(800) {
+        if LAST_PRESENT_BLACK.load(Relaxed) || this < min || self.last.elapsed() > std::time::Duration::from_millis(800) {
             return;
         }
         let n = FRAMES.fetch_add(1, Relaxed) + 1;
         let start = *START.get_or_init(std::time::Instant::now);
         if n >= want {
+            // `elapsed` is from the first world frame to now: `n - 1`
+            // intervals. One frame is timed by the present before it.
             let elapsed = start.elapsed().as_secs_f64().max(1e-9);
-            let ms = elapsed * 1000.0 / n as f64;
+            let intervals = n.saturating_sub(1) as f64;
+            let (fps, ms) = if intervals > 0.0 {
+                let fps = intervals / elapsed;
+                (fps, 1000.0 / fps.max(1e-9))
+            } else {
+                let ms = self.last.elapsed().as_secs_f64() * 1000.0;
+                (1000.0 / ms.max(1e-9), ms)
+            };
             tracing::info!(
                 "world frames: {n} frames, {:.1} fps, {:.1} ms/frame over {:.2} s ({this} draws this frame); exiting (VICTORY_EXIT_AFTER_WORLD_FRAMES)",
-                n as f64 / elapsed,
+                fps,
                 ms,
                 elapsed
             );
             // A file of its own, written and closed: a test reads it the
             // moment the process is gone, whether the log's writer flushed.
             if let Ok(path) = std::env::var("VICTORY_WORLD_REPORT") {
-                let _ = std::fs::write(
-                    path,
-                    format!("world_frames={n}\nfps={:.2}\nms={:.2}\ndraws={this}\n", n as f64 / elapsed, ms),
-                );
+                let _ = std::fs::write(path, format!("world_frames={n}\nfps={fps:.2}\nms={ms:.2}\ndraws={this}\n"));
             }
             // Plot and frame lines' writers are line buffered, but a test
             // reads the file the moment the process is gone.

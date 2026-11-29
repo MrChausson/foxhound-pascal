@@ -165,7 +165,14 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         Err((at, why)) => {
             let n = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "renderer port 1: title memory not in place, a copy as before");
+                tracing::warn!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    window,
+                    why,
+                    pages = %crate::inplace::page_report(start as usize, len as usize),
+                    "renderer port 1: title memory not in place, a copy as before"
+                );
             }
             None
         }

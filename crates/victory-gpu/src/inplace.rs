@@ -539,6 +539,38 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
 
+/// For a refusal: the first pages of `[at, at + len)` as the title's views
+/// show them now — `address:section+offset`, or `none` where no view holds
+/// the byte. Consecutive offsets in one section are what an in-place heap
+/// needs; a jump is a page allocated elsewhere, `none` a page not mapped.
+pub(crate) fn page_report(at: usize, len: usize) -> String {
+    let v = views();
+    let mut out = String::new();
+    let mut page = at;
+    let end = at.saturating_add(len);
+    let mut n = 0;
+    while page < end && n < 12 {
+        match v.views.range(..=page).next_back().filter(|(base, view)| *base + view.0 > page) {
+            Some((&base, &(bytes, section, offset))) => {
+                out.push_str(&format!(
+                    "{page:#x}:{section:x}+{:#x} ",
+                    offset + (page - base) as u64
+                ));
+                page = base + bytes;
+            }
+            None => {
+                out.push_str(&format!("{page:#x}:none "));
+                match v.views.range(page..).next() {
+                    Some((&next, &(bytes, _, _))) => page = next + bytes,
+                    None => break,
+                }
+            }
+        }
+        n += 1;
+    }
+    out
+}
+
 /// The whole stretch of views around `[at, at + len)` that follow one
 /// another in memory and in one section alike, if the range is one run of a
 /// section ([`Cover::Run`]): its first address, its bytes, the section and
