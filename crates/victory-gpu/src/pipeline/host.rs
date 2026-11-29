@@ -442,6 +442,12 @@ impl HostPipeline {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
+        if super::trace() {
+            for s in shaders {
+                let _ = s.translated();
+            }
+            tracing::info!(?shaders, "pipeline: translations done, host compile begins");
+        }
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),

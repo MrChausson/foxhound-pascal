@@ -80,6 +80,13 @@ impl std::fmt::Debug for Shader {
     }
 }
 
+/// `VICTORY_PIPELINE_TRACE=1`: say which shader is being translated, so that
+/// a worker that dies names the phase it died in as well as the pipeline.
+fn trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_TRACE").is_some_and(|v| v == "1"))
+}
+
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
@@ -158,7 +165,13 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
+                if trace() {
+                    tracing::info!(stage = self.stage, hash = %self.hash, "shader: translate begin");
+                }
                 let done = translate(&self.container);
+                if trace() {
+                    tracing::info!(stage = self.stage, hash = %self.hash, ok = done.is_ok(), "shader: translate end");
+                }
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
