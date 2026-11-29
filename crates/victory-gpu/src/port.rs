@@ -78,6 +78,29 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_PORT_VIEWS`: `1` also uses in place, wherever it lies, every
+/// window of title memory outside buffers (memory shaders reach by raw
+/// address) that is view memory, one stretch of a section; unset or
+/// anything else: off. Title buffers keep [`wanted`]'s rule.
+///
+/// Why: such a window otherwise gets a host copy in the PC's memory that
+/// the card uses (`Host::shared_buffer`), pinned while the card holds it. On
+/// an 8 GB card with 16 GB of RAM (RX 6600, 2026-11-28) the windows came to
+/// 2,432 MB of it; with the card's overflow the GPU's share of the PC's RAM
+/// reached 7.6 GB entering the world, free RAM 10 MB, and the device was
+/// removed. Here, on the GTX 1080 Ti at 720p, the windows came to 3,476 MB
+/// in 724 copies while the world loaded (run own12) and helped take the card
+/// to 10,058 MiB, where the guard stopped the run.
+///
+/// Each window gets a region of its own pages only ([`open_region`]'s
+/// `tight`): pages are locked into the PC's memory while a heap stands on
+/// them, and a stretch of the pool can be hundreds of MB the card never
+/// reads.
+pub(crate) fn views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_VIEWS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// A stretch of title memory opened as a heap through a view of ours.
 struct Region {
     start: u64,
@@ -102,6 +125,11 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
+/// Since the start, of the refusals for not one stretch of a section: no view
+/// there, views with holes, views of more than one place (scattered); each a
+/// count and its bytes.
+static WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
@@ -112,11 +140,15 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if !wanted(start, len) {
+    let constants = wanted(start, len);
+    // Windows anywhere with `VICTORY_PORT_VIEWS=1`, each in a region of its
+    // own pages.
+    let views = !constants && window && views_on() && len > 0 && start.checked_add(len).is_some();
+    if !constants && !views {
         return None;
     }
     let host = crate::host::host()?;
-    match place_in(&host.device, start, len) {
+    match place_in_as(&host.device, start, len, views) {
         Ok(placed) => {
             crate::inplace::counted(window, len);
             let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
@@ -143,14 +175,21 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// [`place_for`]'s work: the region holding the pages of `[start, start +
 /// len)`, opened if none does, and a buffer placed in it. `Err` with the
 /// statistic to count and why.
+#[cfg(test)]
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
+    place_in_as(device, start, len, false)
+}
+
+/// [`place_in`], with `tight`: a region opened here holds only the pages
+/// asked for, not the whole stretch around them.
+fn place_in_as(device: &ID3D12Device, start: u64, len: u64, tight: bool) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
         Some(i) => i,
         None => {
-            let region = open_region(device, at, end)?;
+            let region = open_region(device, at, end, tight)?;
             regions.push(region);
             let n = regions.len() - 1;
             let r = &regions[n];
@@ -168,10 +207,19 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
-/// a view of ours of the same pages.
-fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+/// a view of ours of the same pages; with `tight`, only `[at, end)`.
+fn open_region(device: &ID3D12Device, at: u64, end: u64, tight: bool) -> Result<Region, (usize, String)> {
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
-        return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
+        let why = cover(at as usize, (end - at) as usize);
+        // By why, with the bytes (for the line in [`log`]).
+        let k = match why {
+            crate::inplace::Cover::None => 0,
+            crate::inplace::Cover::Holes => 1,
+            _ => 2,
+        };
+        WHY[k * 2].fetch_add(1, Ordering::Relaxed);
+        WHY[k * 2 + 1].fetch_add(end - at, Ordering::Relaxed);
+        return Err((3, format!("not one stretch of a section: {why:?}")));
     };
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.
@@ -179,7 +227,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     if first < LOW && first + bytes > LOW {
         bytes = LOW.saturating_sub(first);
     }
-    if bytes > MOST {
+    if tight || bytes > MOST {
         // Only what was asked for.
         offset += at - first;
         (first, bytes) = (at, end - at);
@@ -286,7 +334,7 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
-    if !on() {
+    if !on() && !views_on() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
@@ -295,7 +343,7 @@ pub(crate) fn log(frames: f64) {
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
-         forgotten (other pages mapped there)",
+         forgotten (other pages mapped there); the not-one-stretch by why: no view {} ({} MB), holes {} ({} MB), scattered {} ({} MB)",
         s[0],
         s[1] >> 20,
         s[2],
@@ -308,6 +356,12 @@ pub(crate) fn log(frames: f64) {
         s[5],
         s[6],
         s[7],
+        WHY[0].load(Ordering::Relaxed),
+        WHY[1].load(Ordering::Relaxed) >> 20,
+        WHY[2].load(Ordering::Relaxed),
+        WHY[3].load(Ordering::Relaxed) >> 20,
+        WHY[4].load(Ordering::Relaxed),
+        WHY[5].load(Ordering::Relaxed) >> 20,
     );
 }
 
