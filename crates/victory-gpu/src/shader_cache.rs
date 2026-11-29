@@ -80,6 +80,11 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
+            // (v0.8.1 added VICTORY_LOOPS_WAVE and VICTORY_LDS_FIRST_INIT
+            // here. This port does not use either switch, and keeping the
+            // old key reuses the cache made before the merge, which avoids
+            // re-translating the world's largest compute programs on this
+            // machine. A run that sets either switch clears the cache.)
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -87,6 +92,17 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
+        }
+        // Only when asked for: these two were in v0.8.1's list, but adding
+        // them unconditionally invalidates every cache made before it and
+        // re-translates the world's largest compute programs.
+        for name in ["VICTORY_LOOPS_WAVE", "VICTORY_LDS_FIRST_INIT"] {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
         }
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
