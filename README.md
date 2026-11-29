@@ -200,10 +200,13 @@ Trois outils pour ne plus attendre le garde VRAM après chaque essai :
   avec ce cache.
 
 Le garde reste à 10,4 Go pour ces runs : nvidia-smi compte aussi la mémoire partagée (les copies
-de fenêtres du titre, ~4 Go) et le pic du premier chargement atteint 10,4-10,5 Go alors que le
-processus n'en tient que 6,5 Go. Tant que ce pic n'est pas réduit (mémoire du titre en place), un
-run complet peut encore s'arrêter avant la frame monde ; `victory replay` reste le chemin rapide
-pour les changements de couche GPU (descriptors, textures, tone map), sans boot ni streaming.
+de fenêtres du titre, ~4 Go) et le pic du premier chargement atteint 10,4-10,8 Go alors que le
+processus n'en tient que 6-6,5 Go. Avec 768 Mo de fenêtres et 256 Mo de buffers sur la carte, le
+premier run mesuré est passé : **3 frames monde à 2,82 fps (355 ms/frame) en 171 s**, au lieu de
+6-8 min. Si le pic repasse au-dessus du garde avant la frame monde, baisser encore
+`VICTORY_CARD_WINDOWS_MB` ou `VICTORY_CARD_BUFFERS_MB` d'un run à l'autre, une variable à la fois.
+`victory replay` reste le chemin de quelques secondes pour les changements de couche GPU
+(descriptors, textures, tone map), sans boot ni streaming.
 
 ## Précharger les pipelines
 
@@ -227,6 +230,7 @@ GTX 1080 Ti, profil Series S, sortie 1280x720, rendu 853x480, fallback FidelityF
 | Monde, frame stable (own21) | 2,0 fps, 4 533 draws, GPU 258 ms, préparation 106 ms |
 | Monde, fenêtres sur la carte 2 Go (own22) | **3,0 fps**, 4 581 draws, GPU 105 ms, préparation 112 ms |
 | Monde, + in-place 324 Mo (own23) | 2,5 fps, 4 578 draws, GPU 128 ms, préparation 152 ms |
+| Boucle rapide (3 frames, cache chaud, 768 Mo de fenêtres) | **2,82 fps, 355 ms/frame, 171 s par essai** |
 | Détail own22 | copies 66 ms (113 Mo), textures 8 ms, readback 49 ms (43 Mo) |
 | VRAM own22 | 8,35 Go dans le processus, 9,63 Go au total, arrêt du garde |
 | Chargement du monde | pics à 6 000-7 500 draws et 3-6 s/frame |

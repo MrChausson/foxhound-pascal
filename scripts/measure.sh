@@ -54,8 +54,8 @@ export VICTORY_TEXTURE_BUDGET_MB="${VICTORY_TEXTURE_BUDGET_MB:-512}"
 # PC's memory: nvidia-smi counts those shared copies too, and they are what
 # took the load's total past the guard while the card's own use was 7.4 GB.
 export VICTORY_TEXTURES_IN_PC="${VICTORY_TEXTURES_IN_PC:-0}"
-export VICTORY_CARD_WINDOWS_MB="${VICTORY_CARD_WINDOWS_MB:-1024}"
-export VICTORY_CARD_BUFFERS_MB="${VICTORY_CARD_BUFFERS_MB:-512}"
+export VICTORY_CARD_WINDOWS_MB="${VICTORY_CARD_WINDOWS_MB:-768}"
+export VICTORY_CARD_BUFFERS_MB="${VICTORY_CARD_BUFFERS_MB:-256}"
 export VICTORY_VRAM_BUDGET_MB="${VICTORY_VRAM_BUDGET_MB:-9216}"
 export VICTORY_VRAM_KILL_MB="${VICTORY_VRAM_KILL_MB:-10400}"
 export VICTORY_PIPELINE_BOOK="${VICTORY_PIPELINE_BOOK:-0}"
@@ -126,7 +126,7 @@ def g(m, i, default="-"):
 wfps = wms = wframes = "-"
 import os
 if os.path.exists(report):
-    vals = dict(line.split("=", 1) for line in open(report) if "=" in line)
+    vals = {k: v.strip() for k, v in (line.split("=", 1) for line in open(report) if "=" in line)}
     wframes, wfps, wms = vals.get("world_frames", "-"), vals.get("fps", "-"), vals.get("ms", "-")
 elif world:
     wframes, wfps, wms = g(world, 1), g(world, 2), g(world, 3)
