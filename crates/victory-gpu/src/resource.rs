@@ -1398,6 +1398,59 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     base
 }
 
+/// How many of the largest levels of a texture the host copies leave out
+/// (`VICTORY_TEXTURE_DROP_MIPS`, 0 by default), so that a world texture's
+/// base level is its quarter (two mips) or sixteenth (four) in each
+/// direction. At a 960x540 render those levels are never the one a sample
+/// reads, and the world's textures are what fill an 11 GiB card: a session
+/// at 1280x720 uploaded 26,425 textures (8.9 GiB) and kept 5.7 GiB of host
+/// copies alive, while at second mips away the same set is a sixteenth of
+/// the bytes to detile, hash, copy and hold.
+///
+/// Only textures the title fills and the host only reads ([`fills`]) of at
+/// least `VICTORY_TEXTURE_DROP_MIN_KB` KiB (512 by default; 0: every such
+/// texture) — small fonts, UI atlases and render targets keep their levels.
+#[cfg(windows)]
+fn drop_levels() -> u32 {
+    static LEVELS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVELS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_DROP_MIPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(0, |levels| levels.min(6))
+    })
+}
+
+/// The smallest texture [`drop_levels`] applies to, in bytes
+/// (`VICTORY_TEXTURE_DROP_MIN_KB`, 512 KiB by default; 0: no floor).
+#[cfg(windows)]
+fn drop_min_bytes() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_DROP_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(512 << 10, |kb| kb << 10)
+    })
+}
+
+/// [`base_level`] with [`drop_levels`] applied: the host copy begins at
+/// least that many levels down, whatever level the views start at. `first`
+/// is `u32::MAX` when no view has asked yet.
+#[cfg(windows)]
+fn wanted_base(desc: &ResourceDesc, first: u32) -> u32 {
+    let drop = drop_levels();
+    let Some(size) = footprint(desc).map(|f| f.size) else {
+        return base_level(desc, if first == u32::MAX { 0 } else { first });
+    };
+    if drop == 0 || size < drop_min_bytes() {
+        return base_level(desc, if first == u32::MAX { 0 } else { first });
+    }
+    let last = u32::from(desc.mip_levels).saturating_sub(1);
+    let first = if first == u32::MAX { drop } else { first.max(drop) };
+    base_level(desc, first.min(last))
+}
+
 /// The bytes of title memory a placed texture with the resource description
 /// `desc` is read from for a view that starts at level `first`; `None` as
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
@@ -1455,7 +1508,7 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    if host.base == 0 || host.base <= wanted_base(&r.desc, first) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1732,9 +1785,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
-            if first != u32::MAX {
-                base = base_level(&r.desc, first);
-            }
+            // (With `VICTORY_TEXTURE_DROP_MIPS` even a texture no view has
+            // asked about yet starts below its largest levels.)
+            base = wanted_base(&r.desc, first);
         }
         MADE_IN_PC.set(false);
         let texture = match texture {
