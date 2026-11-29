@@ -71,10 +71,11 @@ if [ "${VICTORY_PROFILE:-}" = "own-upscaler" ]; then
     export VICTORY_UPSCALER="${VICTORY_UPSCALER:-6}"
 fi
 export VICTORY_LOG=info
-# One compute program (`32ed072b9f845048`) sends the translator into a stack
-# overflow on a cold cache, killing a pipeline worker. Leave its pipeline out
-# until the translator fix lands; the rest of the world still draws.
-export VICTORY_LEAVE_OUT="${VICTORY_LEAVE_OUT:-32ed072b9f845048}"
+# Seven compute programs overflow the 256 MiB pipeline-worker stack inside
+# the host driver's shader compile on a cold cache (the translation itself
+# now succeeds). Leave their pipelines out until vkd3d-proton/the translator
+# is fixed; the rest of the menu and world still draw.
+export VICTORY_LEAVE_OUT="${VICTORY_LEAVE_OUT:-32ed072b9f845048,fdd56d97a806bcca,afeea48bbb9913ad,17829ac71aab4e8d,e8c962358d862e3f,a1b20bc47e3c9597,559d9f0184e15fe3}"
 export VICTORY_D3D12_BACKGROUND="${VICTORY_D3D12_BACKGROUND:-0}"
 export VICTORY_POKE="${VICTORY_POKE:-71b6340:1}"
 # Memory: the default 8 MiB of mesh scratch a list (only indirect mesh uses

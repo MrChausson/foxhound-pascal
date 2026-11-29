@@ -1011,6 +1011,15 @@ impl<'a> Tracer<'a> {
     /// `hi` adds something (with carry) to `high`: `s_addc_u32` or
     /// `v_add_co_ci_u32` with `high` as an operand.
     fn carried(&self, hi: Term, high: Value) -> bool {
+        // A register chain can be cyclic (a phi that adds itself through a
+        // first-lane move): bound the walk instead of overflowing the worker.
+        self.carried_in(hi, high, 64)
+    }
+
+    fn carried_in(&self, hi: Term, high: Value, depth: u32) -> bool {
+        if depth == 0 {
+            return false;
+        }
         let Term::Value(v) = hi else { return false };
         if v == high {
             return true;
@@ -1046,10 +1055,10 @@ impl<'a> Tracer<'a> {
             });
         }
         if let Some(lane) = self.first_lane(v) {
-            return self.carried(self.vorigin(lane), high);
+            return self.carried_in(self.vorigin(lane), high, depth - 1);
         }
         if let Some((_, [a, b])) = self.sop2(v, &["s_addc_u32"]) {
-            return self.carried(a, high) || self.carried(b, high);
+            return self.carried_in(a, high, depth - 1) || self.carried_in(b, high, depth - 1);
         }
         let Some(inst) = self.def(v) else {
             return false;
@@ -1060,7 +1069,7 @@ impl<'a> Tracer<'a> {
         inst.name() == "v_add_co_ci_u32"
             && f.src[..2.min(f.src.len())]
                 .iter()
-                .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried(t, high)))
+                .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried_in(t, high, depth - 1)))
     }
 
     fn why_no_base(&self, dynamic: Option<Value>) -> &'static str {
@@ -1085,9 +1094,16 @@ impl<'a> Tracer<'a> {
 
     /// The terms of the additions that compute `v`.
     fn leaves(&self, v: Value) -> Box<dyn Iterator<Item = Value> + '_> {
+        self.leaves_in(v, 64)
+    }
+
+    fn leaves_in(&self, v: Value, depth: u32) -> Box<dyn Iterator<Item = Value> + '_> {
+        if depth == 0 {
+            return Box::new(std::iter::once(v));
+        }
         match self.sop2(v, &["s_add_u32", "s_add_i32"]) {
             Some((_, terms)) => Box::new(terms.into_iter().flat_map(move |t| match t {
-                Term::Value(x) => self.leaves(x),
+                Term::Value(x) => self.leaves_in(x, depth - 1),
                 Term::Const(_) => Box::new(std::iter::empty()),
             })),
             None => Box::new(std::iter::once(v)),
