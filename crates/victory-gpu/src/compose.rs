@@ -1,14 +1,14 @@
-﻿//! Two presented planes as one image: the console's display puts the second
+//! Two presented planes as one image: the console's display puts the second
 //! (the interface) over the first (the scene), each scaled to the screen.
 //! The game presents so on Series S.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{PCSTR, s};
 
-use crate::host::Host;
+use crate::host::{Host, HostList};
 
 const SOURCE: &str = r#"
 #define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
@@ -31,9 +31,50 @@ float4 ps(V v) : SV_Target {
 }
 "#;
 
+// The fallback writes half-float HDR; map its full range logarithmically
+// before the display's 8-bit composite.
+const TONE_SOURCE: &str = r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+Texture2D<float4> scene : register(t0);
+Texture2D<float4> over : register(t1);
+SamplerState smooth_ : register(s0);
+struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+[RootSignature(RS)]
+float4 ps(V v) : SV_Target {
+    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    s.rgb = log(1.0 + max(s.rgb, 0.0)) / log(101.0);
+    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+}
+"#;
+
+const UPSCALE_SOURCE: &str = r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+Texture2D<float4> scene : register(t0);
+SamplerState smooth_ : register(s0);
+struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+[RootSignature(RS)]
+float4 ps(V v) : SV_Target { return scene.SampleLevel(smooth_, v.uv, 0); }
+"#;
+
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    tone_pso: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
 }
@@ -42,70 +83,49 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
-fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
-    let mut code: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; the out pointer is
-    // ours.
-    unsafe {
-        D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("compose"),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            None,
-        )?;
-    }
-    code.ok_or_else(windows::core::Error::empty)
-}
-
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        let (vs, ps) = (
-            compile(s!("vs"), s!("vs_5_1"))?,
-            compile(s!("ps"), s!("ps_5_1"))?,
-        );
-        // SAFETY: the blobs' own bytes, alive through the calls.
+        let vs = crate::dxc::compile(SOURCE, "vs", "vs_5_1")?;
+        let ps = crate::dxc::compile(SOURCE, "ps", "ps_5_1")?;
+        let tone = crate::dxc::compile(TONE_SOURCE, "ps", "ps_5_1")?;
+        // SAFETY: the shaders' own bytes, alive through the calls.
         unsafe {
-            let bytes = |b: &ID3DBlob| {
-                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-            };
             let device = &host.device;
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
-            let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-                pShaderBytecode: b.GetBufferPointer(),
-                BytecodeLength: b.GetBufferSize(),
-            };
-            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                VS: code(&vs),
-                PS: code(&ps),
-                SampleMask: u32::MAX,
-                RasterizerState: D3D12_RASTERIZER_DESC {
-                    FillMode: D3D12_FILL_MODE_SOLID,
-                    CullMode: D3D12_CULL_MODE_NONE,
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs)?;
+            let make = |pixel: &[u8]| -> windows::core::Result<ID3D12PipelineState> {
+                let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: b.as_ptr().cast(),
+                    BytecodeLength: b.len(),
+                };
+                let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    VS: code(&vs),
+                    PS: code(pixel),
+                    SampleMask: u32::MAX,
+                    RasterizerState: D3D12_RASTERIZER_DESC {
+                        FillMode: D3D12_FILL_MODE_SOLID,
+                        CullMode: D3D12_CULL_MODE_NONE,
+                        ..Default::default()
+                    },
+                    PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    NumRenderTargets: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     ..Default::default()
-                },
-                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                NumRenderTargets: 1,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                ..Default::default()
+                };
+                desc.RTVFormats[0] = format;
+                desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+                    D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+                device.CreateGraphicsPipelineState(&desc)
             };
-            desc.RTVFormats[0] = format;
-            desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
-                D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-            let pso = device.CreateGraphicsPipelineState(&desc)?;
+            let pso = make(&ps)?;
+            let tone_pso = make(&tone)?;
             Ok(Composer {
                 root,
                 pso,
+                tone_pso,
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -124,6 +144,7 @@ impl Composer {
         planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
         back: &ID3D12Resource,
         (width, height): (u32, u32),
+        tone_map: bool,
     ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
             let heap = unsafe {
@@ -138,6 +159,10 @@ impl Composer {
             self.views.push(heap);
         }
         let views = &self.views[slot];
+        if tone_map {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!("tone-mapped display composite recorded"));
+        }
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
         unsafe {
@@ -167,7 +192,7 @@ impl Composer {
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
-            list.SetPipelineState(&self.pso);
+            list.SetPipelineState(if tone_map { &self.tone_pso } else { &self.pso });
             list.SetGraphicsRootDescriptorTable(0, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -188,6 +213,152 @@ impl Composer {
         }
         Ok(())
     }
+}
+
+struct Upscaler {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    format: DXGI_FORMAT,
+    heaps: HashMap<usize, ID3D12DescriptorHeap>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the map is guarded by its mutex.
+unsafe impl Send for Upscaler {}
+
+impl Upscaler {
+    fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        let vs = crate::dxc::compile(UPSCALE_SOURCE, "vs", "vs_5_1")?;
+        let ps = crate::dxc::compile(UPSCALE_SOURCE, "ps", "ps_5_1")?;
+        // SAFETY: the shaders' bytes and description data outlive the calls.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &vs)?;
+            let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: code(&vs),
+                PS: code(&ps),
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            desc.RTVFormats[0] = format;
+            desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+                D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            let pso = host.device.CreateGraphicsPipelineState(&desc)?;
+            Ok(Self {
+                root,
+                pso,
+                format,
+                heaps: HashMap::new(),
+            })
+        }
+    }
+
+    fn record(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        source: &ID3D12Resource,
+        output: &ID3D12Resource,
+        source_format: DXGI_FORMAT,
+    ) -> windows::core::Result<()> {
+        let key = list as *const HostList as usize;
+        if !self.heaps.contains_key(&key) {
+            let heap = unsafe {
+                host.device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })?
+            };
+            self.heaps.insert(key, heap);
+        }
+        let heap = &self.heaps[&key];
+        // SAFETY: live textures, an open list and descriptors this list owns.
+        unsafe {
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            host.device.CreateShaderResourceView(
+                Some(source),
+                Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: source_format,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MipLevels: 1,
+                            ..Default::default()
+                        },
+                    },
+                }),
+                cpu,
+            );
+            let out = output.GetDesc();
+            let rtv = host.rtv(Some(output), None);
+            list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.list.SetGraphicsRootSignature(&self.root);
+            list.list.SetPipelineState(&self.pso);
+            list.list
+                .SetGraphicsRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+            list.list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+            list.list.RSSetViewports(&[D3D12_VIEWPORT {
+                Width: out.Width as f32,
+                Height: out.Height as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]);
+            list.list
+                .RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                    left: 0,
+                    top: 0,
+                    right: out.Width as i32,
+                    bottom: out.Height as i32,
+                }]);
+            list.list.DrawInstanced(3, 1, 0, 0);
+        }
+        Ok(())
+    }
+}
+
+static UPSCALER: Mutex<Option<Upscaler>> = Mutex::new(None);
+
+/// A bilinear colour upscale on a host without a working FSR4 path.
+pub(crate) fn upscale(
+    list: &HostList,
+    source: &ID3D12Resource,
+    output: &ID3D12Resource,
+) -> windows::core::Result<()> {
+    let Some(host) = crate::host::host() else {
+        return Err(windows::core::Error::empty());
+    };
+    // SAFETY: live resources.
+    let (src, out) = unsafe { (source.GetDesc(), output.GetDesc()) };
+    let source_format = view(&src).ok_or_else(windows::core::Error::empty)?;
+    let mut upscaler = UPSCALER.lock().unwrap_or_else(|e| e.into_inner());
+    if upscaler.as_ref().is_none_or(|u| u.format != out.Format) {
+        *upscaler = Some(Upscaler::new(host, out.Format)?);
+    }
+    upscaler
+        .as_mut()
+        .expect("made")
+        .record(host, list, source, output, source_format)
 }
 
 /// Select a legal float-sampled view of a display plane, preserving a typed
@@ -213,6 +384,81 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
 #[cfg(all(test, feature = "diagnostics"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basic_upscale_copies_colour_on_gpu() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let list = host.new_list().unwrap();
+        let texture = |width: u64| {
+            let mut resource = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap();
+            }
+            resource.unwrap()
+        };
+        let source = texture(1);
+        let output = texture(3);
+        let cmds = &list.list;
+        unsafe {
+            cmds.ClearRenderTargetView(host.rtv(Some(&source), None), &[1.0, 0.0, 0.0, 1.0], None);
+            cmds.ResourceBarrier(&[crate::host::transition(
+                &source,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+            upscale(&list, &source, &output).unwrap();
+            cmds.ResourceBarrier(&[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let (buffer, footprint) =
+                crate::capture::read_back(&host.device, cmds, &output).unwrap();
+            list.close();
+            host.execute(&[&list]);
+            let mut mapped = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+            let pixels: [u8; 12] = std::slice::from_raw_parts(start, 12).try_into().unwrap();
+            buffer.Unmap(0, None);
+            assert!(
+                pixels.iter().enumerate().all(|(i, p)| {
+                    let expected = if i % 4 == 0 || i % 4 == 3 { 255 } else { 0 };
+                    p.abs_diff(expected) <= 1
+                }),
+                "{pixels:?}"
+            );
+        }
+    }
 
     #[test]
     fn composes_scaled_premultiplied_plane_on_gpu() {
@@ -293,6 +539,7 @@ mod tests {
                     [(&base, format), (&overlay, format)],
                     &output,
                     (3, 1),
+                    false,
                 )
                 .unwrap();
             cmds.ResourceBarrier(&[crate::host::transition(

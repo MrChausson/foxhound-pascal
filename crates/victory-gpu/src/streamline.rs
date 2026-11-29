@@ -37,7 +37,7 @@ pub use plan::Mode;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -156,11 +156,22 @@ pub const EXPOSURE: usize = 3;
 pub const REACTIVE: usize = 4;
 pub const OUTPUT: usize = 6;
 
+/// The last colour output of the basic fallback, presented directly because
+/// the title's final display plane can stay black without working FSR4.
+static BASIC_OUTPUT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn basic_output() -> Option<crate::object::This> {
+    let resource = BASIC_OUTPUT.load(Relaxed);
+    (resource != 0).then_some(resource as crate::object::This)
+}
+
 /// What became of an upscaling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Taken {
     /// DLSS does it: the title's own must not run.
     Dlss,
+    /// The basic colour upscale did it: the title's own must not run.
+    Basic,
     /// Only noted for frame generation: the title's own runs.
     Noted,
     /// Neither: the title's own runs. Why, for the log.
@@ -907,6 +918,14 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
+    if std::env::var("VICTORY_FSR_FALLBACK").as_deref() == Ok("1") {
+        if up.resources[COLOUR].0.is_null() || up.resources[OUTPUT].0.is_null() {
+            return Taken::No("the basic upscale needs colour and output textures");
+        }
+        let up = *up;
+        let asked = crate::list::external(up.list, Box::new(move |host| basic(host, &up)));
+        return if asked { Taken::Basic } else { Taken::No("the title's list records nowhere") };
+    }
     let Some(plan) = PLAN.get() else {
         return Taken::No("Streamline is not loaded");
     };
@@ -939,6 +958,44 @@ pub fn upscale(up: &Upscale) -> Taken {
         return Taken::No("the title's list records nowhere (no host list)");
     }
     if dlss { Taken::Dlss } else { Taken::Noted }
+}
+
+/// Bilinear colour-only upscaling for hosts where the title's FSR4 cannot
+/// produce its output. It deliberately has no temporal history.
+fn basic(host: &crate::host::HostList, up: &Upscale) -> bool {
+    if crate::external::prepare_input(host, up.resources[COLOUR].0).is_none() {
+        tracing::warn!("basic upscale: the colour texture could not be prepared");
+        return false;
+    }
+    let Some((colour, _)) = crate::external::host_texture(
+        host,
+        up.resources[COLOUR].0,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32,
+    ) else {
+        tracing::warn!("basic upscale: the colour texture has no host copy");
+        return false;
+    };
+    let Some((output, _)) = crate::external::host_texture(
+        host,
+        up.resources[OUTPUT].0,
+        D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+    ) else {
+        tracing::warn!("basic upscale: the output texture has no host copy");
+        return false;
+    };
+    #[cfg(feature = "diagnostics")]
+    if crate::switch::on("VICTORY_DUMP_UPSCALE") {
+        crate::capture::note_target(up.resources[COLOUR].0);
+        crate::capture::note_target(up.resources[OUTPUT].0);
+    }
+    if let Err(e) = crate::compose::upscale(host, &colour, &output) {
+        tracing::warn!(error = %e, "basic upscale was not recorded");
+        return false;
+    }
+    crate::external::output_written(up.resources[OUTPUT].0);
+    BASIC_OUTPUT.store(up.resources[OUTPUT].0 as usize, Release);
+    once!(info, render = ?up.camera.render, output = ?up.camera.output, "basic colour upscale recorded");
+    true
 }
 
 /// The title's own upscaling ran for this reason.
@@ -1888,7 +1945,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         let hooked = present && asked.present_hook && !framegen;
         for round in 0..if hooked { 120 } else { 3 } {
             if hooked && round > 0 {
-                host.present_planes(&base, 0, None, round);
+                host.present_planes(&base, 0, None, round, false);
             }
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
             let list = match host.new_list() {
@@ -1952,7 +2009,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             if let Some(copy) = &copy {
                 lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
             }
-            host.present_planes(&base, 0, None, frame);
+            host.present_planes(&base, 0, None, frame, false);
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
         crate::host::settle_for_fence();

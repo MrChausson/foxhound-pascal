@@ -1058,7 +1058,11 @@ extern "system" fn present(
         && plane.count > 0
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
+        && let original = unsafe { *plane.resources }
+        // The basic FSR fallback's colour output is the complete scene; the
+        // title's later display plane can remain black without FSR4.
+        && let basic = crate::streamline::basic_output()
+        && let resource = basic.unwrap_or(original)
         && let Some(texture) = crate::resource::host_resource(resource)
         && let Some(host) = crate::host::host()
     {
@@ -1081,6 +1085,7 @@ extern "system" fn present(
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
             Shown { frame, resource: resource as usize },
+            basic.is_some(),
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1123,11 +1128,28 @@ fn show_planes(
     state: u32,
     overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
     what: Shown,
+    basic: bool,
 ) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes(texture, state, overlay, what.frame);
+    #[cfg(feature = "diagnostics")]
+    if crate::capture::listed(what.frame) {
+        // SAFETY: live resources passed to this present.
+        let desc = unsafe { texture.GetDesc() };
+        let overlay_desc = overlay.map(|(texture, _)| unsafe { texture.GetDesc() });
+        tracing::info!(
+            frame = what.frame,
+            resource = ?what.resource,
+            width = desc.Width,
+            height = desc.Height,
+            format = desc.Format.0,
+            state = format_args!("{state:#x}"),
+            overlay = ?overlay_desc.map(|d| (d.Width, d.Height, d.Format.0)),
+            "presented display planes"
+        );
+    }
+    let shown = host.present_planes(texture, state, overlay, what.frame, basic);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]

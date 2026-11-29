@@ -21,7 +21,7 @@
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
-    made: OnceLock<Option<HostPipeline>>,
+    made: Arc<OnceLock<Option<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -128,6 +128,11 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+/// Title pipeline objects often repeat the same shaders and graphics state.
+/// They share one host pipeline and one driver compilation.
+static PIPELINES: OnceLock<Mutex<HashMap<String, Arc<OnceLock<Option<HostPipeline>>>>>> =
+    OnceLock::new();
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let mut key = blake3::Hasher::new();
@@ -136,6 +141,14 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let key = key.finalize().to_hex()[..32].to_owned();
+        let made = PIPELINES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(OnceLock::new()))
+            .clone();
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
@@ -149,8 +162,8 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
-            made: OnceLock::new(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            made,
+            key,
             used: AtomicBool::new(false),
         }
     }
@@ -658,6 +671,16 @@ mod tests {
         assert!(ready(&p).is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    #[test]
+    fn identical_pipeline_keys_share_one_compilation() {
+        let shader = |bytes: &'static [u8]| super::super::shader("compute", bytes);
+        let a = Pending::new(vec![shader(b"dedup-a")], None);
+        let b = Pending::new(vec![shader(b"dedup-a")], None);
+        let c = Pending::new(vec![shader(b"dedup-b")], None);
+        assert!(Arc::ptr_eq(&a.made, &b.made));
+        assert!(!Arc::ptr_eq(&a.made, &c.made));
     }
 
     #[test]

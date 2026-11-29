@@ -168,6 +168,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        mesh_as_compute: false,
     })
     .expect("lower");
 
@@ -1905,7 +1906,8 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    })
+            mesh_as_compute: false,
+})
     .expect("lower");
 
     let shader = HostShader {
@@ -2116,7 +2118,8 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    })
+            mesh_as_compute: false,
+})
     .expect("lower");
     let shader = HostShader {
         stage: HwStage::Cs,

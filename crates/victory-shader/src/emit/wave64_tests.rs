@@ -129,7 +129,8 @@ fn lowered_counted(
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    }, counted);
+            mesh_as_compute: false,
+}, counted);
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;
     Ok(HostShader {
@@ -267,7 +268,8 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    });
+            mesh_as_compute: false,
+});
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered.expect("lower");
     assert_eq!(lowered.wave_size, Some(64));
@@ -757,7 +759,8 @@ fn lowered_with_wave(
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    });
+            mesh_as_compute: false,
+});
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered.expect("lower");
     let shader = HostShader {

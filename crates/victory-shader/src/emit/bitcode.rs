@@ -76,6 +76,7 @@ pub(crate) enum Bin {
     UDiv = 3,
     SDiv = 4,
     URem = 5,
+    FDiv = 6,
     Shl = 7,
     LShr = 8,
     AShr = 9,

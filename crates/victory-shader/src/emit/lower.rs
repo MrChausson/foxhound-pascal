@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, flags};
+use super::shader::{
+    BARY_LINEAR_A, BARY_LINEAR_B, BARY_PERSPECTIVE_A, BARY_PERSPECTIVE_B, Shader, flags,
+};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
@@ -81,6 +83,9 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Mesh: emit a compute shader that writes the outputs to the mesh
+    /// output UAVs ([`super::MeshLayout`]) instead of a mesh shader.
+    pub mesh_as_compute: bool,
 }
 
 enum Stop {
@@ -134,6 +139,10 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+/// Mesh output UAV registers (in [`super::shader::MESH_OUT_SPACE`]).
+const MESH_VERTICES: u8 = 0;
+const MESH_INDICES: u8 = 1;
+const MESH_PRIMITIVES: u8 = 2;
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
 const ORDERED_PS_DONE: u16 = 7;
 /// Hardware register (of `s_setreg_b32`) a pixel wave names its packer in
@@ -269,6 +278,8 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
+    /// Host values recovered from corner varyings, for weighted interpolation.
+    fallback_barycentrics: HashMap<V, Barycentric>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -1290,7 +1301,29 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host supports `SV_Barycentrics` and `attributeAtVertex`.
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Sets the host's barycentrics support before shaders are translated.
+pub fn set_host_barycentrics(on: bool) {
+    HOST_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn host_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(on) = BARYCENTRICS_HERE.with(std::cell::Cell::get) {
+        return on;
+    }
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
+    /// A test's host barycentrics support, for its thread only.
+    #[cfg(test)]
+    pub(crate) static BARYCENTRICS_HERE: std::cell::Cell<Option<bool>> = const {
+        std::cell::Cell::new(None)
+    };
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     /// See [`with_local_waves`].
@@ -1433,10 +1466,16 @@ fn own_bits_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what
+/// it writes for the console's own hardware, and barycentrics support.
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(host_barycentrics()),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1937,6 +1976,7 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            s.mesh_as_compute = x.mesh_as_compute;
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -1979,6 +2019,7 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
+            fallback_barycentrics: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -2802,6 +2843,11 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if self.x.native.stage == crate::native::HwStage::Vs && !host_barycentrics() {
+            self.s.add_barycentric_outputs().map_err(|why| {
+                Stop::Fail(ShaderError::Unsupported { offset: 0, what: why })
+            })?;
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -3096,6 +3142,149 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// One corner varying used to recover barycentrics on hosts without
+    /// `SV_Barycentrics`: A is `i + 2*j`, B is `i + 4*j`.
+    fn fallback_barycentric_input(
+        &mut self,
+        perspective: bool,
+        second: bool,
+    ) -> Result<V, Why> {
+        let (name, interp) = match (perspective, second) {
+            (true, false) => (BARY_PERSPECTIVE_A, 2),
+            (true, true) => (BARY_PERSPECTIVE_B, 2),
+            (false, false) => (BARY_LINEAR_A, 4),
+            (false, true) => (BARY_LINEAR_B, 4),
+        };
+        let id = match self.s.inputs.iter().position(|e| e.name == name) {
+            Some(id) => id,
+            None => {
+                let row = match name {
+                    BARY_PERSPECTIVE_A => 28,
+                    BARY_PERSPECTIVE_B => 29,
+                    BARY_LINEAR_A => 30,
+                    BARY_LINEAR_B => 31,
+                    _ => unreachable!(),
+                };
+                let element = SigElement {
+                    name: name.into(),
+                    index: 0,
+                    kind: 0,
+                    comp: 9,
+                    interp,
+                    row: Some(row),
+                    col: 0,
+                    cols: 1,
+                    usage: 0,
+                    half: false,
+                };
+                match self
+                    .s
+                    .inputs
+                    .iter()
+                    .position(|e| e.kind == 28 && e.usage == 0)
+                {
+                    Some(id) => {
+                        self.s.inputs[id] = element;
+                        id
+                    }
+                    None => {
+                        self.s.inputs.push(element);
+                        self.s.inputs.len() - 1
+                    }
+                }
+            }
+        };
+        self.s.inputs[id].usage = 1;
+        match self.load_any_input(id, 0) {
+            Val::I32(value) => Ok(value),
+            Val::Bit(value) => Ok(self.s.m.cast(self.cur, Cast::ZExt, value, self.s.t.i32)),
+            Val::Missing(why) => Err(why),
+        }
+    }
+
+    fn fallback_derivative(&mut self, value: V, opcode: u32) -> V {
+        let c = self.cur;
+        let value = self.s.m.cast(c, Cast::Bitcast, value, self.s.t.f32);
+        self.s
+            .op(c, "unary.f32", Attr::ReadNone, self.s.t.f32, opcode, &[value])
+    }
+
+    fn det3(&mut self, m: [V; 9]) -> V {
+        let [a, b, c, d, e, f, g, h, i] = m;
+        let at = self.cur;
+        let ei = self.s.m.bin(at, Bin::Sub, e, i);
+        let fh = self.s.m.bin(at, Bin::Sub, f, h);
+        let di = self.s.m.bin(at, Bin::Sub, d, i);
+        let fg = self.s.m.bin(at, Bin::Sub, f, g);
+        let dh = self.s.m.bin(at, Bin::Sub, d, h);
+        let eg = self.s.m.bin(at, Bin::Sub, e, g);
+        let minor1 = self.s.m.bin(at, Bin::Sub, ei, fh);
+        let minor2 = self.s.m.bin(at, Bin::Sub, di, fg);
+        let minor3 = self.s.m.bin(at, Bin::Sub, dh, eg);
+        let first = self.s.m.bin(at, Bin::Mul, a, minor1);
+        let second = self.s.m.bin(at, Bin::Mul, b, minor2);
+        let third = self.s.m.bin(at, Bin::Mul, c, minor3);
+        let sub = self.s.m.bin(at, Bin::Sub, first, second);
+        self.s.m.bin(at, Bin::Add, sub, third)
+    }
+
+    /// The three vertex values of an input, recovered from its interpolated
+    /// value and derivatives plus the corner varyings' values and gradients.
+    fn fallback_vertex_values(
+        &mut self,
+        id: usize,
+        col: u8,
+        perspective: bool,
+    ) -> Result<[V; 3], Why> {
+        let input = match self.load_any_input(id, col) {
+            Val::I32(value) => value,
+            Val::Bit(value) => self.s.m.cast(self.cur, Cast::ZExt, value, self.s.t.i32),
+            Val::Missing(why) => return Err(why),
+        };
+        let c = self.cur;
+        let f32t = self.s.t.f32;
+        let input = self.s.m.cast(c, Cast::Bitcast, input, f32t);
+        let a = self.fallback_barycentric_input(perspective, false)?;
+        let b = self.fallback_barycentric_input(perspective, true)?;
+        let a = self.s.m.cast(c, Cast::Bitcast, a, f32t);
+        let b = self.s.m.cast(c, Cast::Bitcast, b, f32t);
+        let ax = self.fallback_derivative(a, 85);
+        let ay = self.fallback_derivative(a, 86);
+        let bx = self.fallback_derivative(b, 85);
+        let by = self.fallback_derivative(b, 86);
+        let two = self.s.m.f32(2.0f32.to_bits());
+        let one = self.s.m.f32(1.0f32.to_bits());
+        let j = self.s.m.bin(c, Bin::Sub, b, a);
+        let twice_a = self.s.m.bin(c, Bin::Mul, two, a);
+        let i = self.s.m.bin(c, Bin::Sub, twice_a, b);
+        let ij = self.s.m.bin(c, Bin::Add, i, j);
+        let l0 = self.s.m.bin(c, Bin::Sub, one, ij);
+        let jx = self.s.m.bin(c, Bin::Sub, bx, ax);
+        let jy = self.s.m.bin(c, Bin::Sub, by, ay);
+        let twice_ax = self.s.m.bin(c, Bin::Mul, two, ax);
+        let twice_ay = self.s.m.bin(c, Bin::Mul, two, ay);
+        let ix = self.s.m.bin(c, Bin::Sub, twice_ax, bx);
+        let iy = self.s.m.bin(c, Bin::Sub, twice_ay, by);
+        let minus_one = self.s.m.f32((-1.0f32).to_bits());
+        let neg_ix = self.s.m.bin(c, Bin::Mul, minus_one, ix);
+        let neg_jx = self.s.m.bin(c, Bin::Mul, minus_one, jx);
+        let neg_iy = self.s.m.bin(c, Bin::Mul, minus_one, iy);
+        let neg_jy = self.s.m.bin(c, Bin::Mul, minus_one, jy);
+        let l0x = self.s.m.bin(c, Bin::Add, neg_ix, neg_jx);
+        let l0y = self.s.m.bin(c, Bin::Add, neg_iy, neg_jy);
+        let dx = self.fallback_derivative(input, 85);
+        let dy = self.fallback_derivative(input, 86);
+        let det = self.det3([l0, i, j, l0x, ix, jx, l0y, iy, jy]);
+        let p0 = self.det3([input, i, j, dx, ix, jx, dy, iy, jy]);
+        let p1 = self.det3([l0, input, j, l0x, dx, jx, l0y, dy, jy]);
+        let p2 = self.det3([l0, i, input, l0x, ix, dx, l0y, iy, dy]);
+        Ok([
+            self.s.m.bin(c, Bin::FDiv, p0, det),
+            self.s.m.bin(c, Bin::FDiv, p1, det),
+            self.s.m.bin(c, Bin::FDiv, p2, det),
+        ])
+    }
+
     /// Barycentric `index` (0 i, 1 j) of `kind` as a value: a channel of
     /// `SV_Barycentrics` declared with the same interpolation mode.
     ///
@@ -3112,6 +3301,32 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if !host_barycentrics() {
+            // shortcut: centroid and sample weights use the center varyings;
+            // their differences appear only on primitive edges.
+            let perspective = matches!(mode, 2 | 3 | 6);
+            let result = (|| -> Result<V, Why> {
+                let a = self.fallback_barycentric_input(perspective, false)?;
+                let b = self.fallback_barycentric_input(perspective, true)?;
+                let c = self.cur;
+                let f32t = self.s.t.f32;
+                let a = self.s.m.cast(c, Cast::Bitcast, a, f32t);
+                let b = self.s.m.cast(c, Cast::Bitcast, b, f32t);
+                let j = self.s.m.bin(c, Bin::Sub, b, a);
+                let two = self.s.m.f32(2.0f32.to_bits());
+                let twice_a = self.s.m.bin(c, Bin::Mul, two, a);
+                let i = self.s.m.bin(c, Bin::Sub, twice_a, b);
+                let weight = if index == 0 { i } else { j };
+                Ok(self.s.m.cast(c, Cast::Bitcast, weight, self.s.t.i32))
+            })();
+            return match result {
+                Ok(value) => {
+                    self.fallback_barycentrics.insert(value, kind);
+                    Val::I32(value)
+                }
+                Err(why) => Val::Missing(why),
+            };
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -5189,7 +5404,7 @@ impl<'a> Lower<'a> {
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
         }
-        if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
+        if !(1..=128).contains(&threads) || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
@@ -5219,8 +5434,10 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if !self.s.mesh_as_compute {
+            self.s
+                .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -5239,17 +5456,64 @@ impl<'a> Lower<'a> {
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
+            if self.s.mesh_as_compute {
+                self.mesh_out_store(MESH_INDICES, index, &[z, z, z]);
+            } else {
+                self.s.op(
+                    self.cur,
+                    "emitIndices",
+                    Attr::NoUnwind,
+                    void,
+                    169,
+                    &[index, z, z, z],
+                );
+            }
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// Mesh run as compute: stores `vals` (consecutive dwords) for vertex or
+    /// primitive `slot` of this group in mesh output UAV `out`, at dword
+    /// `dword` of its record. See [`super::MeshLayout`] for the layout.
+    fn mesh_out_store_at(&mut self, out: u8, slot: V, dword: u32, vals: &[V]) {
+        let mesh = self.s.mesh.expect("mesh");
+        let (per_group, record) = match out {
+            MESH_VERTICES => (mesh.max_vertices, 4 * self.s.outputs.len() as u32),
+            MESH_INDICES => (mesh.max_primitives, 3),
+            _ => (mesh.max_primitives, 4 * self.s.prims.len() as u32),
+        };
+        let c = self.cur;
+        let g = self.mesh_group_id();
+        let n = self.s.m.i32(per_group);
+        let first = self.s.m.bin(c, Bin::Mul, g, n);
+        let index = self.s.m.bin(c, Bin::Add, first, slot);
+        let rec = self.s.m.i32(record * 4);
+        let base = self.s.m.bin(c, Bin::Mul, index, rec);
+        let within = self.s.m.i32(dword * 4);
+        let off = self.s.m.bin(c, Bin::Add, base, within);
+        let h = self.s.mesh_out_handle(out);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mut args = vec![h, off, iu];
+        args.extend(vals);
+        args.resize(3 + 4, iu);
+        args.push(self.s.m.i8((1u8 << vals.len()) - 1));
+        args.push(self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s
+            .op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    fn mesh_out_store(&mut self, out: u8, slot: V, vals: &[V]) {
+        self.mesh_out_store_at(out, slot, 0, vals);
+    }
+
+    /// Mesh run as compute: the group's number (its id in x).
+    fn mesh_group_id(&mut self) -> V {
+        let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        g
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -11415,27 +11679,60 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
-        let mode = match eval {
-            Eval::Mode(mode) => mode,
-            Eval::Weights { .. } => 1,
-        };
-        let e = &mut self.s.inputs[id];
-        if e.interp != mode && e.usage != 0 {
-            return Err("one input interpolated two ways");
-        }
-        e.interp = mode;
         let Eval::Weights { p0, i, j } = eval else {
+            let Eval::Mode(mode) = eval else { unreachable!() };
+            let e = &mut self.s.inputs[id];
+            if e.interp != mode && e.usage != 0 {
+                return Err("one input interpolated two ways");
+            }
+            e.interp = mode;
             return match self.load_any_input(id, col) {
                 Val::I32(x) => Ok(x),
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        if !host_barycentrics() {
+            let ik = i.and_then(|v| self.fallback_barycentrics.get(&v).copied());
+            let jk = j.and_then(|v| self.fallback_barycentrics.get(&v).copied());
+            let perspective = ik
+                .or(jk)
+                .is_none_or(|kind| matches!(kind, Barycentric::PerspectiveCenter
+                    | Barycentric::PerspectiveCentroid
+                    | Barycentric::PerspectiveSample));
+            let mode = if perspective { 2 } else { 4 };
+            let e = &mut self.s.inputs[id];
+            if e.interp != mode && e.usage != 0 {
+                return Err("one input interpolated two ways");
+            }
+            e.interp = mode;
+            let [v0, v1, v2] = self.fallback_vertex_values(id, col, perspective)?;
+            let c = self.cur;
+            let f32t = self.s.t.f32;
+            let mut acc = p0.then_some(v0);
+            for (vk, weight) in [(v1, i), (v2, j)] {
+                let Some(weight) = weight else { continue };
+                let weight = self.s.m.cast(c, Cast::Bitcast, weight, f32t);
+                let delta = self.s.m.bin(c, Bin::Sub, vk, v0);
+                let term = self.s.m.bin(c, Bin::Mul, weight, delta);
+                acc = Some(match acc {
+                    Some(value) => self.s.m.bin(c, Bin::Add, value, term),
+                    None => term,
+                });
+            }
+            let value = acc.ok_or("an interpolation")?;
+            return Ok(self.s.m.cast(c, Cast::Bitcast, value, self.s.t.i32));
+        }
+        let e = &mut self.s.inputs[id];
+        if e.interp != 1 && e.usage != 0 {
+            return Err("one input interpolated two ways");
+        }
+        e.interp = 1;
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -11448,7 +11745,10 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        if !host_barycentrics() {
+            return Err("the host GPU has no barycentrics");
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -11473,11 +11773,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
@@ -12474,7 +12774,7 @@ impl<'a> Lower<'a> {
         // tbuffer formats alike).
         let d16 = name.contains("_format_d16_");
         let plain = name.replace("_format_d16_", "_format_");
-        let (typed, count) = match plain
+        let (typed, count): (bool, u32) = match plain
             .strip_prefix("buffer_load_")
             .or(plain.strip_prefix("buffer_store_"))
             .or(plain.strip_prefix("tbuffer_load_"))
@@ -13152,7 +13452,19 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
+            let comp = el.comp;
+            if self.s.mesh_as_compute {
+                // The record holds every output's four dwords, raw bits.
+                let out = if primitive {
+                    MESH_PRIMITIVES
+                } else {
+                    MESH_VERTICES
+                };
+                let slot = self.mesh_thread();
+                self.mesh_out_store_at(out, slot, id as u32 * 4 + u32::from(col), &[x]);
+                continue;
+            }
+            let (suffix, x) = match comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -13233,13 +13545,25 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
+        let indices: Vec<V> = indices.iter().map(|&i| self.s.m.select(c, culled, z, i)).collect();
+        if self.s.mesh_as_compute {
+            // Indices are into the vertex buffer of all groups: this group's
+            // first vertex is added (a culled triangle stays 0, 0, 0).
+            let g = self.mesh_group_id();
+            let n = self.s.m.i32(self.s.mesh.expect("mesh").max_vertices);
+            let first = self.s.m.bin(c, Bin::Mul, g, n);
+            let shifted: Vec<V> = indices
+                .iter()
+                .map(|&i| self.s.m.bin(c, Bin::Add, i, first))
+                .collect();
+            self.mesh_out_store(MESH_INDICES, flat, &shifted);
+        } else {
+            let mut args = vec![flat];
+            args.extend(indices);
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -13760,6 +14084,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_as_compute: false,
         })
         .map(|_| ())
     }
@@ -13810,6 +14135,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_as_compute: false,
         })
     }
 
@@ -13980,6 +14306,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_as_compute: false,
         }).unwrap();
 
         let container =

@@ -663,6 +663,17 @@ pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
+    if library().is_none() {
+        // Proton may not expose ID3D12PipelineLibrary1. The title pipeline
+        // book and the driver's own cache still benefit from the used list.
+        let Some(dir) = DIR.get() else { return };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let used: Vec<String> = used().iter().flatten().cloned().collect();
+        let _ = write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes());
+        return;
+    }
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -878,6 +889,17 @@ pub(crate) fn note_used(key: &str) {
     let set = used.get_or_insert_with(HashSet::new);
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
         USED_CHANGED.store(true, Ordering::Relaxed);
+        // A VRAM guard can end the process before the periodic save. Keep the
+        // used list append-only so the next warm still sees this pipeline.
+        if let Some(dir) = DIR.get()
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(EARLY_FILE))
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "{key}");
+        }
     }
 }
 

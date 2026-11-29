@@ -140,7 +140,8 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        let fallback = std::env::var("VICTORY_FSR_FALLBACK").as_deref() == Ok("1");
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || (!streamline::serving() && !fallback) {
             return found;
         }
         match (&found, symbol) {
@@ -164,7 +165,7 @@ fn interpose(name: &str, original: usize) -> Option<usize> {
         ffxQuery as *const () as usize,
         ffxDispatch as *const () as usize,
     ][i];
-    tracing::info!(name, original = format_args!("{original:#x}"), "FidelityFX: the title's import goes through ours (DLSS / frame generation)");
+    tracing::info!(name, original = format_args!("{original:#x}"), "FidelityFX: the title's import goes through ours (DLSS / frame generation / basic fallback)");
     Some(ours)
 }
 
@@ -208,7 +209,10 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
-    let shipping = streamline::upscaling().then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
+    let fallback = std::env::var("VICTORY_FSR_FALLBACK").as_deref() == Ok("1");
+    let shipping = (streamline::upscaling() || fallback)
+        .then(|| shipping_sizes(asked.max_render, asked.max_output))
+        .flatten();
     let clamped = shipping.is_some();
     let code = if let Some((render, output)) = shipping {
         let mut fitted = asked;
@@ -225,7 +229,7 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
             made_render = ?fitted.max_render,
             made_output = ?fitted.max_output,
             code,
-            "FidelityFX: the title's upscaler made at a size its shipping FSR4 accepts; DLSS upscales to the size asked"
+            "FidelityFX: the title's upscaler made at a size its shipping FSR4 accepts; the host upscales to the size asked"
         );
         code
     } else {
@@ -314,7 +318,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {
-        Taken::Dlss => OK,
+        Taken::Dlss | Taken::Basic => OK,
         Taken::Noted => own(),
         Taken::No(why) if created.clamped => {
             // The title's FidelityFX on a context made for 1080p at the
@@ -361,7 +365,7 @@ fn first_dispatch(d: &DispatchUpscale, created: &Created) {
         pre_exposure = d.pre_exposure,
         reset = d.reset != 0,
         sharpening = d.enable_sharpening != 0,
-        resources = ?d.resources.iter().map(|r| (r.resource as usize != 0, r.description[1], r.description[2], r.description[3], r.state)).collect::<Vec<_>>(),
+        resources = ?d.resources.iter().map(|r| (r.resource as usize, r.description[0], r.description[1], r.description[2], r.description[3], r.state)).collect::<Vec<_>>(),
         "FidelityFX: the title's first upscale dispatch (resources: present, format, width, height, state)"
     );
 }

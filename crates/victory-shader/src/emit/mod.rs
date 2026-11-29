@@ -93,6 +93,9 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+#[cfg(all(test, windows))]
+mod mesh_compute_tests;
+mod mesh_vs;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -120,9 +123,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_barycentrics, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
+    MESH_COMPUTE_SPACES, MESH_OUT_SPACE,
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
@@ -450,6 +454,20 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+
+    /// How far its bindings move for a mesh program run as compute.
+    pub fn space_shift(&self) -> u32 {
+        let compute = || -> Option<bool> {
+            let c = Container::parse(&self.dxil).ok()?;
+            let word = c.part(FourCC::DXIL)?.data.get(0..4)?;
+            Some(u32::from_le_bytes(word.try_into().ok()?) >> 16 == 5)
+        };
+        if self.stage == HwStage::Ms && compute() == Some(true) {
+            MESH_COMPUTE_SPACES
+        } else {
+            0
+        }
+    }
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -463,6 +481,202 @@ pub struct UserData {
     pub root: RootType,
     /// Dword within the parameter.
     pub dword: u32,
+}
+
+/// What a mesh program translated by [`translate_mesh_as_compute`] writes,
+/// for hosts without mesh shaders (an experiment, issue #3).
+///
+/// The program is a compute shader with the mesh program's thread group,
+/// dispatched with the title's group count in x. It binds the user data,
+/// samplers and root views as any translated shader, and three raw UAVs
+/// in [`MESH_OUT_SPACE`]. Group `g` writes:
+///
+/// * `u0`, vertices: vertex `v` at record `g * max_vertices + v`, each record
+///   [`vertex_dwords`](Self::vertex_dwords) dwords: four per element of
+///   the mesh program's output signature, in signature order, the raw bits
+///   it exports (32-bit floats or integers as the element declares).
+/// * `u1`, triangles: primitive `p` at record `g * max_primitives + p`, three
+///   32-bit indices into `u0`'s records (the group's first vertex added).
+///   Triangles no lane exports, or exports culled, are `0, 0, 0` (no area),
+///   so an indexed draw of `3 * max_primitives` indices per group draws the
+///   group's triangles.
+/// * `u2`, per-primitive outputs: record `g * max_primitives + p`, four
+///   dwords per element of the primitive signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshLayout {
+    /// Lanes per group (`[numthreads(threads, 1, 1)]`).
+    pub threads: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    /// Dwords per vertex record in `u0`.
+    pub vertex_dwords: u32,
+    /// Dwords per primitive record in `u2` (0: none).
+    pub primitive_dwords: u32,
+}
+
+impl MeshLayout {
+    /// Bytes `groups` groups write to `u0`, `u1` and `u2`.
+    pub fn bytes(&self, groups: u32) -> [u64; 3] {
+        let g = u64::from(groups);
+        [
+            g * u64::from(self.max_vertices) * u64::from(self.vertex_dwords) * 4,
+            g * u64::from(self.max_primitives) * 12,
+            g * u64::from(self.max_primitives) * u64::from(self.primitive_dwords) * 4,
+        ]
+    }
+}
+
+/// A mesh program for hosts without mesh shaders: the compute shader that
+/// runs it, and the vertex shader that draws what it wrote.
+///
+/// To draw `groups` groups: dispatch [`compute`](Self::compute) with
+/// `(groups, 1, 1)` and the `u0`-`u2` buffers of [`MeshLayout::bytes`];
+/// then bind `u0`-`u2` as the root SRVs `t0`-`t2` in [`MESH_OUT_SPACE`] and
+/// draw [`vertex`](Self::vertex) with the title's pixel shader as a
+/// triangle list of `3 * max_primitives * groups`:
+///
+/// * indices, with `u1` as a 32-bit index buffer;
+/// * or, when [`expanded`](Self::expanded), vertices (no index buffer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshFallback {
+    pub compute: HostShader,
+    pub vertex: HostShader,
+    /// The program has per-primitive outputs: the vertex shader passes them
+    /// on as constant outputs, drawn three unshared vertices per primitive.
+    pub expanded: bool,
+    pub layout: MeshLayout,
+}
+
+/// D3D12's limit on what one mesh shader group outputs, in bytes
+/// (DirectX-Specs `d3d/MeshShader.md`, "Mesh shader output size limits").
+/// The compute form of a [`MeshFallback`] writes to buffers and has none.
+pub const MESH_OUTPUT_LIMIT: u32 = 32 * 1024;
+
+/// What D3D12 counts against [`MESH_OUTPUT_LIMIT`]: 4 bytes per component
+/// of every vertex output element times the vertex maximum rounded up to
+/// 32, plus the same for the primitive outputs and maximum.
+fn mesh_output_bytes_of(
+    outputs: &[container::SigElement],
+    prims: &[container::SigElement],
+    max_vertices: u32,
+    max_primitives: u32,
+) -> u32 {
+    let bytes =
+        |els: &[container::SigElement]| els.iter().map(|e| 4 * u32::from(e.cols)).sum::<u32>();
+    bytes(outputs) * max_vertices.next_multiple_of(32)
+        + bytes(prims) * max_primitives.next_multiple_of(32)
+}
+
+/// What the mesh program of a console shader container outputs per group,
+/// as D3D12 counts it against [`MESH_OUTPUT_LIMIT`], with the signatures and
+/// maxima the translation declares; `None` without a mesh program.
+pub fn mesh_output_bytes(container: &[u8]) -> Result<Option<u32>, ShaderError> {
+    let c = Container::parse(container)?;
+    let Some(dxil) = c.part(FourCC::DXIL) else {
+        return Ok(None);
+    };
+    let Some(native) = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Ms)
+    else {
+        return Ok(None);
+    };
+    let crate::native::StageIo::Ms(ms) = &native.io else {
+        return Ok(None);
+    };
+    let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
+        c.part(fourcc).map_or(Ok(Vec::new()), |p| signature(p.data))
+    };
+    let outputs = sig(FourCC::OSG1)?;
+    // As `emit` declares them: without the primitive id and cull flag.
+    let mut prims = sig(FourCC::PSG1)?;
+    prims.retain(|e| !matches!(e.kind, 10 | 30));
+    Ok(Some(mesh_output_bytes_of(
+        &outputs,
+        &prims,
+        ms.max_vertices,
+        ms.max_primitives,
+    )))
+}
+
+/// Translates the mesh program of a console shader container as a compute
+/// shader that writes its vertices and triangles to buffers, and the
+/// vertex shader that draws them ([`MeshFallback`]).
+pub fn translate_mesh_as_compute(container: &[u8]) -> Result<MeshFallback, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Ms)
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a mesh program",
+        })?;
+    let p = crate::spill::build(&native)?;
+    // As `translate`: structurisation first, for per-lane descriptors.
+    let st = structure::structure(&p);
+    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &native)?;
+    let st = st?;
+    emit_mesh_as_compute(&c, &native, &p, &st, &io, &res)
+}
+
+/// [`translate_mesh_as_compute`] for a program whose earlier stages already
+/// ran.
+pub fn emit_mesh_as_compute(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<MeshFallback, ShaderError> {
+    let crate::native::StageIo::Ms(ms) = &native.io else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a mesh program run as compute that is no mesh program",
+        });
+    };
+    let (compute, _wave, outputs, prims) = emit_mesh_program(c, native, p, st, io, res)?;
+    let layout = MeshLayout {
+        threads: ms.threads,
+        max_vertices: ms.max_vertices,
+        max_primitives: ms.max_primitives,
+        vertex_dwords: 4 * outputs.len() as u32,
+        primitive_dwords: 4 * prims.len() as u32,
+    };
+    Ok(MeshFallback {
+        compute,
+        vertex: fallback_vertex_shader(&outputs, &prims, &layout),
+        expanded: !prims.is_empty(),
+        layout,
+    })
+}
+
+/// The vertex shader of a [`MeshFallback`].
+fn fallback_vertex_shader(
+    outputs: &[container::SigElement],
+    prims: &[container::SigElement],
+    layout: &MeshLayout,
+) -> HostShader {
+    HostShader {
+        stage: HwStage::Vs,
+        dxil: mesh_vs::vertex_shader(
+            outputs,
+            prims,
+            layout.vertex_dwords,
+            layout.primitive_dwords,
+        ),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+    }
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -1070,6 +1284,7 @@ fn emit_program_plain(
         outputs,
         prims,
         mesh_stride,
+        mesh_as_compute: false,
     })?;
     let counted = match early {
         EarlyDepth::NotAsked => None,
@@ -1104,6 +1319,132 @@ fn emit_program_plain(
         root_indexed_views: res.root_indexed_views.clone(),
     };
     Ok((shader, wave_size))
+}
+
+fn emit_mesh_program(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>, Vec<container::SigElement>, Vec<container::SigElement>), ShaderError> {
+    let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
+        match c.part(fourcc) {
+            Some(part) => signature(part.data),
+            None => Ok(Vec::new()),
+        }
+    };
+    let pixel = native.stage == HwStage::Ps;
+    let mut inputs = sig(FourCC::ISG1)?;
+    let mut outputs = sig(FourCC::OSG1)?;
+    // Interpolation as DXC declares it by default; pixel inputs that are
+    // read get the mode their barycentrics say.
+    let interpolated = if pixel { &mut inputs } else { &mut outputs };
+    for e in interpolated {
+        e.interp = match (e.kind, e.comp) {
+            (3, _) => 4,
+            // Constant, as DXC declares it (the AMD compiler crashed on a
+            // front face without a mode).
+            (13, _) => 1,
+            // Until a read says which mode (`lower`).
+            (28, _) => 2,
+            (0 | 6 | 7, 9) => 2,
+            (0, _) => 1,
+            _ => 0,
+        };
+    }
+    // (DexNom/VIctory 5f4c3df4.)
+    if native.stage == HwStage::Vs
+        && let Some(psv) = c.part(FourCC::PSV0)
+    {
+        vertex_output_interpolation(psv.data, &mut outputs)?;
+    }
+    // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
+    // wants the position centroid (or per sample), as DXC declares it then.
+    if pixel && outputs.iter().any(|e| matches!(e.kind, 18 | 19)) {
+        for e in inputs.iter_mut().filter(|e| e.kind == 3) {
+            e.interp = 5;
+        }
+    }
+    // Per-primitive outputs are constant. The console never exports a
+    // primitive id or cull flag a mesh shader writes (it culls with the
+    // primitive export), so those rows are left out.
+    let mut prims = sig(FourCC::PSG1)?;
+    prims.retain(|e| !matches!(e.kind, 10 | 30));
+    for e in &mut prims {
+        e.interp = 1;
+    }
+    // A mesh group's id arrives multiplied by max(threads, vertices,
+    // primitives) (the code divides by that); the thread count is in PSV0
+    // from runtime info version 2 on.
+    // shortcut: older containers fall back to the group's lane count, right
+    // when the HLSL group fills its waves (the title's do).
+    let mesh_stride = match &native.io {
+        crate::native::StageIo::Ms(ms) => {
+            let psv = c.part(FourCC::PSV0).map(|p| p.data);
+            let threads = psv
+                .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
+                .and_then(|d| crate::dxbc::u32_at(d, 4 + 36).ok());
+            threads.map_or(ms.threads, |t| {
+                t.max(ms.max_vertices).max(ms.max_primitives)
+            })
+        }
+        _ => 0,
+    };
+    // (as `lower` decides it, counted for a program that translates)
+    let early = match &native.io {
+        crate::native::StageIo::Ps { db_shader_control, .. } => {
+            early_depth_of(*db_shader_control, &outputs, early_depth())
+        }
+        _ => EarlyDepth::NotAsked,
+    };
+    let kept = (outputs.clone(), prims.clone());
+    let l = lower::lower(&lower::Parts {
+        native,
+        p,
+        st,
+        io,
+        res,
+        inputs,
+        outputs,
+        prims,
+        mesh_stride,
+        mesh_as_compute: true,
+    })?;
+    let counted = match early {
+        EarlyDepth::NotAsked => None,
+        EarlyDepth::Given => Some(0),
+        EarlyDepth::Off => Some(1),
+        EarlyDepth::Exports => Some(2),
+    };
+    if let Some(n) = counted {
+        EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let wave_size = l.wave_size;
+    let shader = HostShader {
+        stage: native.stage,
+        dxil: l.dxil,
+        user_data: l.user_data,
+        static_samplers: l
+            .samplers
+            .iter()
+            .enumerate()
+            .map(|(n, &w)| {
+                let mut s = StaticSampler::from_words(w);
+                if l.cmp_samplers >> n & 1 != 0 {
+                    s.filter |= 0x80;
+                }
+                s
+            })
+            .collect(),
+        samplers: l.samplers,
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        root_uavs: l.root_uavs,
+        root_indexed_views: res.root_indexed_views.clone(),
+    };
+    Ok((shader, wave_size, kept.0, kept.1))
 }
 
 /// The title's vertex output interpolation lives in PSV0. A float packed
@@ -1568,6 +1909,7 @@ mod tests {
                 outputs,
                 prims: vec![],
                 mesh_stride: 0,
+                mesh_as_compute: false,
             })
             .unwrap();
             let before = early_depth_counts();
@@ -2597,7 +2939,8 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
-        })
+                    mesh_as_compute: false,
+})
         .unwrap();
         // The calls that read the SRV: 28 a dword, 7 with four a call.
         let wide = shader_opt() & super::bitcode::opt::WIDE != 0;
@@ -2754,7 +3097,8 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
-        })
+                    mesh_as_compute: false,
+})
         .unwrap();
         let mut dxil = l.dxil;
         #[cfg(windows)]
@@ -3074,6 +3418,46 @@ mod barycentric_tests {
         let isg1 = isg1.part(FourCC::ISG1).unwrap().data;
         let rw: Vec<u8> = (0..2).map(|k| isg1[8 + 32 * k + 25]).collect();
         assert!(rw.contains(&0b110), "{rw:?}");
+        validate(&shader);
+    }
+
+    #[test]
+    fn a_host_without_barycentrics_uses_interpolated_corner_varyings() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        lower::BARYCENTRICS_HERE.with(|on| on.set(Some(false)));
+        let result = pixel(&words, PERSP_CENTER);
+        lower::BARYCENTRICS_HERE.with(|on| on.set(None));
+        let shader = result.unwrap();
+        let (features, inputs) = parts(&shader);
+        assert_eq!(features & 0x2_0000, 0, "native barycentrics requested");
+        assert!(inputs.iter().any(|e| e.name == super::shader::BARY_PERSPECTIVE_A));
+        assert!(inputs.iter().any(|e| e.name == super::shader::BARY_PERSPECTIVE_B));
+        assert!(inputs.iter().all(|e| e.kind != 28));
+        validate(&shader);
+    }
+
+    #[test]
+    fn weighted_interpolation_without_barycentrics_recovers_the_vertex_values() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [
+            0xC810_0100, // v_interp_p1_f32 v4, v0, attr0.y
+            0xC811_0101, // v_interp_p2_f32 v4, v1, attr0.y
+            0x1006_02F0, // v_mul_f32 v3, 0.5, v1
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC809_0003, // v_interp_p2_f32 v2, v3, attr0.x
+            v_add_f32(2, 2, 4),
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        lower::BARYCENTRICS_HERE.with(|on| on.set(Some(false)));
+        let result = pixel(&words, PERSP_CENTER);
+        lower::BARYCENTRICS_HERE.with(|on| on.set(None));
+        let shader = result.unwrap();
+        let (features, inputs) = parts(&shader);
+        assert_eq!(features & 0x2_0000, 0, "native barycentrics requested");
+        assert!(inputs.iter().all(|e| e.kind != 28));
         validate(&shader);
     }
 
