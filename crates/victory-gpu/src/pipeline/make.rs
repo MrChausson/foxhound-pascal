@@ -569,9 +569,18 @@ fn workers() -> bool {
                 .name(format!("victory-pipelines-{i}"))
                 // Wine/Proton's default stack is too small for the deepest
                 // shader structurisation: the worker died with
-                // STATUS_STACK_OVERFLOW while translating the world's
-                // compute programs (2026-11-29). Reserved, committed on use.
-                .stack_size(256 << 20)
+                // STATUS_STACK_OVERFLOW while translating seven of the
+                // world's compute programs (2026-11-29). 256 MiB still
+                // overflowed on them; the stack is reserved, committed on
+                // use, so 1 GiB costs address space only
+                // (`VICTORY_PIPELINE_STACK_MB` says another).
+                .stack_size(
+                    (std::env::var("VICTORY_PIPELINE_STACK_MB")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .map_or(1024, |mb| mb.clamp(64, 2048)) as usize)
+                        << 20,
+                )
                 .spawn(move || {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself

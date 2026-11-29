@@ -10437,6 +10437,19 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            if let Some([budget, used, shared_budget, shared_used]) = host().and_then(|h| h.video_memory()) {
+                tracing::info!(
+                    "the card's memory this process holds: {} MB of {} MB (the PC's memory shared with it: {} MB of {} MB); \
+                     host textures alive {} MB, {} MB free in their blocks; copies of title memory in the card {} MB",
+                    used >> 20,
+                    budget >> 20,
+                    shared_used >> 20,
+                    shared_budget >> 20,
+                    crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed) >> 20,
+                    crate::pool::texture_room() >> 20,
+                    crate::shadow::live_span_bytes() >> 20
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);

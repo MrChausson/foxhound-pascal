@@ -309,6 +309,46 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// How many idle host lists stay now. Each keeps its allocator, and an
+/// allocator that recorded a world frame keeps the driver's memory for it
+/// (the high-water mark) across resets: at 633 lists alive the process held
+/// 9.0 GB of the card with only 1.8 GB of host textures and 0.2 GB free in
+/// their blocks (run own14, GTX 1080 Ti). So the pool follows the card:
+/// `VICTORY_LIST_POOL_MOST` if set, else all 512 below 80 % of the budget,
+/// 128 below 88 %, and 32 above (the next frames make new lists and throw
+/// them away, which costs CPU but gives the memory back).
+#[cfg(windows)]
+fn idle_most() -> usize {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(n) = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_LIST_POOL_MOST").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.min(IDLE_MOST.0))
+    }) {
+        return n;
+    }
+    // Asked once a second: the query is the system's.
+    let second = crate::host::now_ms() / 1000 + 1;
+    let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    if last >> 10 == second {
+        return (last & 0x3ff) as usize;
+    }
+    let most = match crate::host::host().and_then(|h| h.video_memory()) {
+        Some([budget, used, ..]) if budget > 0 => {
+            let pct = (u128::from(used) * 100) / u128::from(budget);
+            if pct >= 88 {
+                32
+            } else if pct >= 80 {
+                128
+            } else {
+                IDLE_MOST.0
+            }
+        }
+        _ => IDLE_MOST.0,
+    };
+    LAST.store((second << 10) | most as u64, std::sync::atomic::Ordering::Relaxed);
+    most
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -351,17 +391,30 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            // Its submission has run: its prelude serves another list.
-            host.give_prelude();
-            continue;
+        let most = idle_most();
+        {
+            // The pool shrinks as the card fills, not just stops growing:
+            // the allocators let go are the driver's memory for their
+            // recorded world frames.
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            while idle.0.len() > most {
+                if let Some(Idle(_, bytes)) = idle.0.pop() {
+                    idle.1 = idle.1.saturating_sub(bytes);
+                }
+            }
+            if idle.0.len() >= most {
+                drop(idle);
+                // Its submission has run: its prelude serves another list.
+                host.give_prelude();
+                continue;
+            }
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < most && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
