@@ -1168,97 +1168,22 @@ pub(crate) fn irreducible_edge(
     index: &[usize],
 ) -> Option<(usize, usize)> {
     let &entry = order.first()?;
-    // A forward-only CFG is reducible without a dominator calculation. Keep
-    // the original block and successor order when reporting an edge.
-    let mut edges = order.iter().flat_map(|&b| {
-        let successors = match blocks[b].exit {
-            Exit::Jump(s) => [Some(s), None],
-            Exit::Branch { taken, not_taken } => [Some(taken), Some(not_taken)],
-            Exit::End | Exit::Indirect => [None, None],
-        };
-        successors
-            .into_iter()
-            .flatten()
-            .filter(move |&s| index[s] <= index[b])
-            .map(move |s| (b, s))
-    });
-    let first = edges.next()?;
     let idom = idoms(blocks, order, index);
-    // A few short walks are cheaper than indexing the tree. Once their total
-    // cost reaches the number of reachable blocks, index it once.
-    let mut budget = order.len();
-    let mut spans = None;
-    for (b, s) in std::iter::once(first).chain(edges) {
-        let mut d = b;
-        while spans.is_none() && d != s && d != entry {
-            if budget == 0 {
-                spans = Some(dominator_intervals(&idom, order));
-                break;
+    for &b in order {
+        for s in blocks[b].exit.successors() {
+            if index[s] > index[b] {
+                continue;
             }
-            budget -= 1;
-            d = idom[d];
-        }
-        let dominates = spans
-            .as_ref()
-            .map_or(d == s, |spans| spans[s].0 <= spans[b].0 && spans[b].0 < spans[s].1);
-        if !dominates {
-            return Some((b, s));
+            let mut d = b;
+            while d != s && d != entry {
+                d = idom[d];
+            }
+            if d != s {
+                return Some((b, s));
+            }
         }
     }
     None
-}
-
-/// Half-open DFS intervals of the reachable immediate-dominator tree. A block
-/// dominates precisely the blocks whose entry lies in its interval.
-fn dominator_intervals(idom: &[usize], order: &[usize]) -> Vec<(usize, usize)> {
-    let mut spans = vec![(0, 0); idom.len()];
-    let Some(&entry) = order.first() else {
-        return spans;
-    };
-    let none = usize::MAX;
-    let mut child = vec![none; idom.len()];
-    let mut sibling = vec![none; idom.len()];
-    for &b in &order[1..] {
-        let parent = idom[b];
-        sibling[b] = child[parent];
-        child[parent] = b;
-    }
-    // Walk the tree without recursion, even for a deeply nested shader.
-    let (mut b, mut clock) = (entry, 0);
-    loop {
-        spans[b].0 = clock;
-        clock += 1;
-        if child[b] != none {
-            b = child[b];
-            continue;
-        }
-        loop {
-            spans[b].1 = clock;
-            if b == entry {
-                return spans;
-            }
-            if sibling[b] != none {
-                b = sibling[b];
-                break;
-            }
-            b = idom[b];
-        }
-    }
-}
-
-/// Mark reachable blocks dominated by any selected block. Immediate
-/// dominators precede their children in reverse postorder, so one pass
-/// propagates the mark without repeatedly walking ancestors.
-pub(crate) fn dominated_by_any(
-    idom: &[usize],
-    order: &[usize],
-    selected: impl Fn(usize) -> bool,
-) -> Vec<bool> {
-    let mut marked = vec![false; idom.len()];
-    for &b in order {
-        marked[b] = selected(b) || (idom[b] != b && marked[idom[b]]);
-    }
-    marked
 }
 
 /// Each block's immediate dominator (the entry's is itself, unreachable
@@ -1292,10 +1217,6 @@ pub(crate) fn idoms(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<u
                 } else {
                     intersect(&idom, q, new)
                 };
-                // No other predecessor can move the common dominator above entry.
-                if new == entry {
-                    break;
-                }
             }
             if idom[b] != new {
                 idom[b] = new;
