@@ -9,15 +9,18 @@ Port local de [FoxHound](https://github.com/readmet3xt-lab/foxhound), lui-même 
 
 ## État actuel
 
-Le port atteint désormais le monde 3D et produit une image visible, mais **il n'est pas encore fluide
-ni validé sur une longue session de jeu**. Les derniers runs sont des tests headless automatisés,
-pas une preuve de gameplay entièrement contrôlable.
+Le port atteint le monde 3D, affiche la plage d'ouverture et laisse le personnage visible, mais **il
+n'est pas encore fluide ni validé sur une longue session de jeu**. Les menus tiennent 30 fps ; la
+première scène chargée mesurée tient 2 à 3 fps à 720p (4 500 draws, GPU 105-130 ms, préparation
+110-150 ms). Les runs restent des tests headless automatisés, pas une preuve de gameplay
+entièrement contrôlable.
 
-> **Blocage connu (29/11).** Le merge de FoxHound v0.8.1 et les correctifs d'image sont sur les
-> branches `upstream-v081` et `visual-fix`, mais un shader compute du menu (`32ed072b9f845048`) et
-> plusieurs de ses voisins font déborder la pile du traducteur sur un cache froid. Le binaire stable
-> précédent reste installé dans le dossier du jeu ; le profil `own-upscaler` et le tone map neutre
-> ne pourront être testés qu'après correction de ce débordement (ou préchauffage complet du cache).
+> **Blocage connu (29/11).** Sept programmes compute du monde font encore déborder la pile des
+> workers de pipelines (1 Gio ne suffit pas) dans la compilation vkd3d-proton. L'un d'eux est
+> l'upscaler temporel du titre : avec `VICTORY_UPSCALER=6` le monde est noir alors que l'interface
+> s'affiche. Le profil utilise donc `VICTORY_UPSCALER=7` (fallback FidelityFX), qui rend l'image.
+> Les sept restent dans `VICTORY_LEAVE_OUT` ; les remettre tue les workers et les pipelines du monde
+> ne finissent jamais (run own18).
 
 Matériel de référence :
 
@@ -37,7 +40,21 @@ Matériel de référence :
 - **FSR4 de secours** : upscale bilinéaire couleur-only, tone map neutre et composition du second
   plan d'interface. La courbe neutre garde 1.0 comme blanc, compresse les hautes lumières au-dessus
   de 0.8 et encode en sRGB pour une swapchain 8 bits ; `VICTORY_TONEMAP=log|off` permet de revenir à
-  l'ancienne courbe ou de la couper. Le FSR4 temporel natif n'est pas reproduit.
+  l'ancienne courbe ou de la couper. Le FSR4 temporel natif n'est pas reproduit. C'est le chemin
+  visible du profil 720p : l'upscaler interne du titre produit un monde noir.
+- **`VICTORY_TEXTURE_DROP_MIPS` réellement appliqué** : le switch était documenté mais absent du
+  code. Deux mips retirés font passer les textures du monde de 5,7 Go à 1,7 Go et les copies en
+  attente de 8,9 Go à 793 Mo (21 134 copies, 424 Mo, run own11). Les textures de moins de
+  `VICTORY_TEXTURE_DROP_MIN_KB` Kio (512 par défaut) gardent tous leurs niveaux.
+- **Réglages moteur du titre** (PR #3817, sites vérifiés octet par octet) : `VICTORY_LOD_SCALE=0.35`,
+  `VICTORY_SMALL_CULL=2.5`, `VICTORY_VEHICLE_LOD_BIAS=0.5`, `VICTORY_LOW_SHADOWS=1024`. Les draws
+  du monde passent d'environ 6 000 à 4 500.
+- **Port renderer `VICTORY_PORT_VIEWS` + `VICTORY_INPLACE=1`** : les fenêtres de mémoire du titre
+  qui sont une région entière commitée (privée ou vue de section) sont utilisées en place au lieu
+  d'être copiées. 68 fenêtres (324 Mo) passent en place ; les vues éparpillées gardent leur copie.
+- **Mémoire de la carte** : `VICTORY_CARD_BUFFERS=1` et `VICTORY_CARD_WINDOWS_MB=2048` placent les
+  buffers et fenêtres du titre sur la carte. Le GPU du monde passe de 258 ms à 105 ms ; sans eux,
+  les shaders lisent plusieurs Go par PCIe.
 - **Déduplication des pipelines** : plusieurs objets pipeline identiques partagent désormais une
   seule compilation D3D12.
 - **Préchauffage des pipelines utilisés** : `VICTORY_PIPELINE_BOOK=1` enregistre les pipelines rencontrés
@@ -82,20 +99,27 @@ Il configure automatiquement :
 - `VICTORY_KEYS_FILE` pour les entrées clavier ;
 - `VICTORY_CAPTURE` et `VICTORY_CAPTURE_WORLD` pour les images ;
 - `VICTORY_BARYCENTRICS=0` et `VICTORY_FSR_FALLBACK=1` ;
-- `VICTORY_TEXTURE_DROP_MIPS=2`, `VICTORY_TEXTURE_BUDGET_MB=256` et
-  `VICTORY_TEXTURE_AWAY_MS=8000` pour que le monde reste texturé sans saturer la carte ;
-- `VICTORY_WIDE_MERGE=1` et `VICTORY_MESH_BYTES_MB=8` ;
-- un garde VRAM à 9 Go.
+- `VICTORY_TEXTURE_DROP_MIPS=2`, `VICTORY_TEXTURE_AWAY_MS=8000` et un budget texture de 512 Mo
+  dans le profil 720p (256 Mo hors profil) pour que le monde reste texturé sans saturer la carte ;
+- `VICTORY_WIDE_MERGE=1` et `VICTORY_MESH_BYTES_MB=2` ;
+- les switches CPU du profil 4 Go (`VICTORY_TEXTURE_NO_WAIT`, `VICTORY_JOIN_COPIES`,
+  `VICTORY_CARD_REHASH_RUNS`, `VICTORY_RELAY_COPY`, `VICTORY_INDIRECT_WINDOW`,
+  `VICTORY_INDIRECT_BATCH=2`, `VICTORY_CARD_STEPS=2`, `VICTORY_SHOW_AFTER`,
+  `VICTORY_UPLOAD_AHEAD`, `VICTORY_MAP_THREADS=1`) ;
+- quatre workers de pipelines à 1 Gio de pile (`VICTORY_PIPELINE_STACK_MB`) ;
+- un garde VRAM à 9,5 Go.
 
-Un profil alternatif utilise l'upscaler temporel interne du jeu au lieu du fallback FSR4 :
+Le profil `own-upscaler` est le profil 720p utilisé pour les mesures :
 
 ```bash
 VICTORY_PROFILE=own-upscaler scripts/run-headless-perf.sh mon-run
 ```
 
-Il règle `VICTORY_OUTPUT=1280x720`, `VICTORY_RENDER_SCALE=0.75` et `VICTORY_UPSCALER=6` ; le titre
-rend alors 960x540 et présente en 1280x720. Les sites sont comparés octet par octet avant patch et
-laissés tels quels si le build du titre diffère.
+Il règle `VICTORY_OUTPUT=1280x720`, `VICTORY_DISPLAY_MODE=1280x720`,
+`VICTORY_RENDER_SCALE=0.75` et `VICTORY_UPSCALER=7` (fallback FidelityFX). Le titre rend à
+853x480 et le fallback présente en 1280x720. `VICTORY_UPSCALER=6` (upscaler interne) est noir
+tant que ses programmes compute déborderont la pile. Les sites sont comparés octet par octet
+avant patch et laissés tels quels si le build du titre diffère.
 
 Le script contient des chemins propres à la machine de développement. Avant de l'utiliser ailleurs,
 adapter au minimum :
@@ -147,7 +171,7 @@ Le script vide ce fichier au démarrage ; on peut lui ajouter des lignes pendant
 
 ### Garde VRAM
 
-Le seuil par défaut est de **9 000 Mo**, interrogé toutes les 0,5 s. Il peut être modifié :
+Le seuil par défaut est de **9 500 Mo**, interrogé toutes les 0,5 s. Il peut être modifié :
 
 ```bash
 VICTORY_VRAM_KILL_MB=8500 scripts/run-headless-perf.sh mon-run
@@ -170,28 +194,32 @@ Les fichiers sont conservés dans `~/.cache/victory/cache/pipelines`.
 
 ## Dernières mesures
 
-Mesures sans captures, avec pipelines préchauffés et profil mémoire du script :
+GTX 1080 Ti, profil Series S, sortie 1280x720, rendu 853x480, fallback FidelityFX, 29/11/2026 :
 
 | Scène | Résultat |
 |---|---|
-| Menus | environ 30 fps |
-| Première frame chargée | 6,8 fps, 375 draws, environ 60 ms de préparation |
-| Frame lourde suivante | 1,4 fps, 2 389 draws |
-| Frame lourde : détail | copies 123 ms, textures 342 ms, GPU 35 ms, readback 90 ms |
-| VRAM | arrêt propre du garde vers 9,0 Go |
-| Pipelines mesh refusés | 0 |
-| Shaders barycentriques refusés | 0 |
+| Menus | 30 fps, 10 draws, 0,7-0,9 ms GPU, 1,6-2,1 Go sur la carte |
+| Monde, frame stable (own21) | 2,0 fps, 4 533 draws, GPU 258 ms, préparation 106 ms |
+| Monde, fenêtres sur la carte 2 Go (own22) | **3,0 fps**, 4 581 draws, GPU 105 ms, préparation 112 ms |
+| Monde, + in-place 324 Mo (own23) | 2,5 fps, 4 578 draws, GPU 128 ms, préparation 152 ms |
+| Détail own22 | copies 66 ms (113 Mo), textures 8 ms, readback 49 ms (43 Mo) |
+| VRAM own22 | 8,35 Go dans le processus, 9,63 Go au total, arrêt du garde |
+| Chargement du monde | pics à 6 000-7 500 draws et 3-6 s/frame |
 
-Ces chiffres ne sont pas une moyenne de jeu : ils décrivent les frames disponibles avant l'arrêt du
-garde VRAM.
+Le gain GPU de 258 à 105 ms vient de `VICTORY_CARD_WINDOWS_MB=2048` : sans lui, les shaders lisent
+plusieurs Go de mémoire du titre par PCIe. Le CPU reste dominé par le miroir (copies et readbacks),
+et le garde VRAM arrête encore les runs après quelques frames stables.
 
 ## Limites connues
 
-- **Performance insuffisante** : le thread de préparation reste dominé par les copies et les
-  readbacks de la mémoire du titre.
-- **Pas de session longue validée** : stabilité, contrôles et progression complète restent à prouver.
-- **Qualité visuelle dégradée** : le profil utilise `VICTORY_TEXTURE_DROP_MIPS=4` et un budget texture
-  de 32 Mo. Des flous et artefacts sont attendus.
+- **Performance insuffisante** : 3 fps au mieux dans le monde ; le thread de préparation reste
+  dominé par les copies et readbacks de la mémoire du titre, et 4 500 draws coûtent 105 ms de GPU.
+- **Sept compute shaders non compilés** : la pile vkd3d-proton déborde même à 1 Gio. Ils restent
+  hors du run ; l'un d'eux est l'upscaler interne du titre, d'où le fallback FidelityFX.
+- **Pas de session longue validée** : le garde VRAM arrête les runs vers 9,6-10 Go ; stabilité,
+  contrôles et progression complète restent à prouver.
+- **Qualité visuelle dégradée** : image très claire (le ciel de coucher de soleil sature), grain de
+  l'upscale bilinéaire, rectangle blanc artefactuel près du personnage, effets des compute manquants.
 - **FSR4 simplifié** : pas d'historique temporel, de reconstruction de détail ni de motion-vector
   handling complet.
 - **Pas de DLSS/Frame Generation sur Pascal** dans ce port.
@@ -200,10 +228,17 @@ garde VRAM.
 
 ## Pistes prioritaires
 
-1. Réduire les copies/readbacks mémoire par frame.
-2. Étudier le schéma meshless FF7 Rebirth v7 pour remplacer le fallback mesh actuel.
-3. Valider une session de gameplay contrôlable et stable.
-4. Ajouter FSR 3 Frame Generation seulement après obtention d'un monde stable.
+1. **Mémoire du titre en place** : les 3,5 Go de fenêtres refusées par `committed_whole` sont des
+   vues éparpillées (plusieurs régions) ou des pages non commitées. Résoudre l'adresse console vers
+   `(section, offset)` dans `xmem`, mapper une vue à nous et ouvrir un heap dessus supprimerait les
+   copies, les readbacks et les lectures PCIe d'un coup. C'est le levier vers 30 fps.
+2. **Déborder la pile vkd3d** : identifier si la récursion est dans `victory-shader` ou dans le
+   compilateur DXIL de vkd3d-proton, puis aplatir le DXIL émis ou corriger la récursion. Cela
+   restaurerait l'upscaler interne et les effets manquants.
+3. **Exposition et tone map** : comparer `VICTORY_TONEMAP=off|log` et l'exposition du titre pour
+   éliminer la saturation du ciel et le rectangle blanc.
+4. Valider une session de gameplay contrôlable et stable, puis seulement envisager la génération
+   d'images.
 
 ## Crédits et licence
 

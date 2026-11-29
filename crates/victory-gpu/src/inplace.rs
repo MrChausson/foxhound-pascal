@@ -120,7 +120,7 @@ pub(crate) struct Placed {
 pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
-    if !private_whole(at as usize, bytes as usize) {
+    if !committed_whole(at as usize, bytes as usize) {
         return Err(None);
     }
     let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
@@ -137,11 +137,8 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
-    if cover(start as usize, len as usize) != Cover::None {
-        STATS[4].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
+    // Committed whole, private or a view: [`committed_whole`] says, and a
+    // scattered view fails it (several regions) and keeps its copy.
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -650,6 +647,22 @@ pub(crate) fn private_whole(at: usize, len: usize) -> bool {
     n != 0
         && info.State == mem::MEM_COMMIT
         && info.Type == mem::MEM_PRIVATE
+        && info.Protect == mem::PAGE_READWRITE
+        && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
+}
+
+/// Whether `[at, at + len)` is one whole region of committed read-write
+/// memory, private or a view of a section. `OpenExistingHeapFromAddress1`
+/// takes both, and a title's page pool is a view: run own12 refused 3.5 GB
+/// of windows while the world loaded because [`private_whole`] said no.
+pub(crate) fn committed_whole(at: usize, len: usize) -> bool {
+    // SAFETY: plain data filled in by the query.
+    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+    n != 0
+        && info.State == mem::MEM_COMMIT
+        && matches!(info.Type, mem::MEM_PRIVATE | mem::MEM_MAPPED)
         && info.Protect == mem::PAGE_READWRITE
         && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
 }
