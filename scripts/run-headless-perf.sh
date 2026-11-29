@@ -9,7 +9,7 @@ run=${1:-run1}
 cap_linux="$HOME/.local/share/victory/captures/$run"
 cap_win="Z:${cap_linux//\//\\}"
 keys_linux="$HOME/.local/share/victory/keys.txt"
-mkdir -p "$HOME/.cache/victory/vkd3d" "$HOME/.cache/victory/dxvk"
+mkdir -p "$HOME/.cache/victory/vkd3d" "$HOME/.cache/victory/dxvk" "$cap_linux"
 : > "$keys_linux"
 
 # Windows paths for the layer (Proton's Z: is the host root).
@@ -37,7 +37,7 @@ export VICTORY_DXC='Z:\run\media\faster\gta6\victory'
 export VICTORY_DXIL='Z:\run\media\faster\gta6\victory\dxil.dll'
 export VICTORY_FALLBACK_DUMP="${VICTORY_FALLBACK_DUMP:-Z:\run\media\faster\gta6\victory\fallback-dump}"
 export VICTORY_DYNAMIC_SLOTS="${VICTORY_DYNAMIC_SLOTS:-65536}"
-export VICTORY_PIPELINE_WORKERS=8
+export VICTORY_PIPELINE_WORKERS="${VICTORY_PIPELINE_WORKERS:-8}"
 export VICTORY_PIPELINE_BOOK=1
 export VICTORY_PIPELINE_LOWEST=0
 export VICTORY_PIPELINE_WAIT_MS=0
@@ -49,18 +49,39 @@ export VICTORY_SHADER_LOOP_LIMIT=256
 export VICTORY_RELAY="${VICTORY_RELAY:-2}"
 export VICTORY_LATE_WAIT="${VICTORY_LATE_WAIT:-3}"
 export VICTORY_WIDE_BACK="${VICTORY_WIDE_BACK:-1}"
-# Performance profile measured on the 1080 Ti: fewer resident mips and a
-# smaller view heap leave room for several world frames before the guard.
-export VICTORY_TEXTURE_DROP_MIPS="${VICTORY_TEXTURE_DROP_MIPS:-4}"
+# Performance profile measured on the 1080 Ti. Two mips gone (the low-end
+# guide's setting) keeps the world textured instead of black; the 1 GiB
+# budget is a starting point, not the old 32 MiB starvation budget.
+export VICTORY_TEXTURE_DROP_MIPS="${VICTORY_TEXTURE_DROP_MIPS:-2}"
 export VICTORY_COPY_PLAIN="${VICTORY_COPY_PLAIN:-1}"
+export VICTORY_WIDE_MERGE="${VICTORY_WIDE_MERGE:-1}"
+# Keep a texture slot's last host copy for eight seconds when its pages are
+# streamed out (the code's default is three): at one frame a second, three
+# seconds is three frames, which is not enough for arms, hands and posters.
+export VICTORY_TEXTURE_AWAY_MS="${VICTORY_TEXTURE_AWAY_MS:-8000}"
+# Drain the streaming backlog faster than the default budget (the pass still
+# has its own time cap; see VICTORY_TEXSPK_PASS_MS).
+export VICTORY_TEXTURE_STAGE_MB="${VICTORY_TEXTURE_STAGE_MB:-384}"
+# Optional experiment: let the title's own temporal upscaler draw the world
+# at 960x540 inside a 1280x720 output, instead of the FidelityFX fallback.
+# `VICTORY_PROFILE=own-upscaler scripts/run-headless-perf.sh run` turns it on.
+if [ "${VICTORY_PROFILE:-}" = "own-upscaler" ]; then
+    export VICTORY_OUTPUT="${VICTORY_OUTPUT:-1280x720}"
+    export VICTORY_RENDER_SCALE="${VICTORY_RENDER_SCALE:-0.75}"
+    export VICTORY_UPSCALER="${VICTORY_UPSCALER:-6}"
+fi
 export VICTORY_LOG=info
+# One compute program (`32ed072b9f845048`) sends the translator into a stack
+# overflow on a cold cache, killing a pipeline worker. Leave its pipeline out
+# until the translator fix lands; the rest of the world still draws.
+export VICTORY_LEAVE_OUT="${VICTORY_LEAVE_OUT:-32ed072b9f845048}"
 export VICTORY_D3D12_BACKGROUND="${VICTORY_D3D12_BACKGROUND:-0}"
 export VICTORY_POKE="${VICTORY_POKE:-71b6340:1}"
-# Conservative memory: 1 MiB of mesh scratch a list, 32 MiB texture budget,
-# no copies in the card's memory. The watcher polls every 0.5 s and stops at
-# 9 GiB, below the 11.1 GiB that hung this machine.
-export VICTORY_MESH_BYTES_MB="${VICTORY_MESH_BYTES_MB:-1}"
-export VICTORY_TEXTURE_BUDGET_MB="${VICTORY_TEXTURE_BUDGET_MB:-32}"
+# Memory: the default 8 MiB of mesh scratch a list (only indirect mesh uses
+# it, but it is nearly free), and 1 GiB of texture copies. The watcher polls
+# every 0.5 s and stops at 9 GiB, below the 11.1 GiB that hung this machine.
+export VICTORY_MESH_BYTES_MB="${VICTORY_MESH_BYTES_MB:-8}"
+export VICTORY_TEXTURE_BUDGET_MB="${VICTORY_TEXTURE_BUDGET_MB:-1024}"
 export VICTORY_VRAM_KILL_MB="${VICTORY_VRAM_KILL_MB:-9000}"
 export VICTORY_KEYS_FILE="$keys_win"
 export VICTORY_CAPTURE="$cap_win"

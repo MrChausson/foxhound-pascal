@@ -55,6 +55,39 @@ float4 ps(V v) : SV_Target {
 }
 "#;
 
+// The fallback writes linear HDR. Map 1.0 to display white, keep the
+// shadows and midtones, and roll highlights off softly before the sRGB
+// encode. `SRGB` is defined only when the swap chain is 8-bit; a float swap
+// chain takes the linear values (the compositor encodes them).
+const NEUTRAL_SOURCE: &str = r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+Texture2D<float4> scene : register(t0);
+Texture2D<float4> over : register(t1);
+SamplerState smooth_ : register(s0);
+struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+[RootSignature(RS)]
+float4 ps(V v) : SV_Target {
+    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float3 x = max(s.rgb, 0.0);
+    // 0.8 is the knee; 1.0 maps to ~0.93 and anything above 2 to white.
+    float3 over_white = 0.8 + 0.2 * (1.0 - exp(-(x - 0.8) * 5.0));
+    x = select(x <= 0.8, x, over_white);
+    x = saturate(x);
+#ifdef SRGB
+    x = select(x <= 0.0031308, x * 12.92, 1.055 * pow(x, 1.0 / 2.4) - 0.055);
+#endif
+    return float4(saturate(o.rgb + x * (1 - saturate(o.a))), 1);
+}
+"#;
+
 const UPSCALE_SOURCE: &str = r#"
 #define RS "DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
@@ -71,10 +104,26 @@ V vs(uint id : SV_VertexID) {
 float4 ps(V v) : SV_Target { return scene.SampleLevel(smooth_, v.uv, 0); }
 "#;
 
+/// What the display composite does with the scene's colour space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tone {
+    /// Already display-encoded (or a float swap chain that must stay linear
+    /// apart from the composite): sample and blend as before.
+    None,
+    /// The old logarithmic curve, kept for A/B (`VICTORY_TONEMAP=log`).
+    Log,
+    /// Linear HDR to an 8-bit swap chain: neutral curve and sRGB encode.
+    NeutralSrgb,
+    /// Linear HDR to a float swap chain: neutral curve, no encode.
+    NeutralLinear,
+}
+
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
-    tone_pso: ID3D12PipelineState,
+    log_pso: ID3D12PipelineState,
+    neutral_srgb_pso: ID3D12PipelineState,
+    neutral_linear_pso: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
 }
@@ -87,7 +136,10 @@ impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
         let vs = crate::dxc::compile(SOURCE, "vs", "vs_5_1")?;
         let ps = crate::dxc::compile(SOURCE, "ps", "ps_5_1")?;
-        let tone = crate::dxc::compile(TONE_SOURCE, "ps", "ps_5_1")?;
+        let log = crate::dxc::compile(TONE_SOURCE, "ps", "ps_5_1")?;
+        let neutral_srgb = format!("#define SRGB 1\n{NEUTRAL_SOURCE}");
+        let neutral_srgb = crate::dxc::compile(&neutral_srgb, "ps", "ps_5_1")?;
+        let neutral_linear = crate::dxc::compile(NEUTRAL_SOURCE, "ps", "ps_5_1")?;
         // SAFETY: the shaders' own bytes, alive through the calls.
         unsafe {
             let device = &host.device;
@@ -121,11 +173,15 @@ impl Composer {
                 device.CreateGraphicsPipelineState(&desc)
             };
             let pso = make(&ps)?;
-            let tone_pso = make(&tone)?;
+            let log_pso = make(&log)?;
+            let neutral_srgb_pso = make(&neutral_srgb)?;
+            let neutral_linear_pso = make(&neutral_linear)?;
             Ok(Composer {
                 root,
                 pso,
-                tone_pso,
+                log_pso,
+                neutral_srgb_pso,
+                neutral_linear_pso,
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -144,7 +200,7 @@ impl Composer {
         planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
         back: &ID3D12Resource,
         (width, height): (u32, u32),
-        tone_map: bool,
+        tone: Tone,
     ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
             let heap = unsafe {
@@ -159,9 +215,9 @@ impl Composer {
             self.views.push(heap);
         }
         let views = &self.views[slot];
-        if tone_map {
+        if tone != Tone::None {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::info!("tone-mapped display composite recorded"));
+            ONCE.call_once(|| tracing::info!(?tone, "tone-mapped display composite recorded"));
         }
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
@@ -192,7 +248,12 @@ impl Composer {
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
-            list.SetPipelineState(if tone_map { &self.tone_pso } else { &self.pso });
+            list.SetPipelineState(match tone {
+                Tone::None => &self.pso,
+                Tone::Log => &self.log_pso,
+                Tone::NeutralSrgb => &self.neutral_srgb_pso,
+                Tone::NeutralLinear => &self.neutral_linear_pso,
+            });
             list.SetGraphicsRootDescriptorTable(0, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -539,7 +600,7 @@ mod tests {
                     [(&base, format), (&overlay, format)],
                     &output,
                     (3, 1),
-                    false,
+                    Tone::None,
                 )
                 .unwrap();
             cmds.ResourceBarrier(&[crate::host::transition(

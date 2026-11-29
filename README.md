@@ -28,8 +28,10 @@ Matériel de référence :
   varyings de coins interpolés et une reconstruction des valeurs par sommet.
 - **Secours DXC** pour les shaders HLSL internes que le compilateur système sous Proton refuse ou
   dont il retire la root signature.
-- **FSR4 de secours** : upscale bilinéaire couleur-only, tone map logarithmique et composition du
-  second plan d'interface. Le FSR4 temporel natif n'est pas reproduit.
+- **FSR4 de secours** : upscale bilinéaire couleur-only, tone map neutre et composition du second
+  plan d'interface. La courbe neutre garde 1.0 comme blanc, compresse les hautes lumières au-dessus
+  de 0.8 et encode en sRGB pour une swapchain 8 bits ; `VICTORY_TONEMAP=log|off` permet de revenir à
+  l'ancienne courbe ou de la couper. Le FSR4 temporel natif n'est pas reproduit.
 - **Déduplication des pipelines** : plusieurs objets pipeline identiques partagent désormais une
   seule compilation D3D12.
 - **Préchauffage des pipelines utilisés** : `VICTORY_PIPELINE_BOOK=1` enregistre les pipelines rencontrés
@@ -74,7 +76,20 @@ Il configure automatiquement :
 - `VICTORY_KEYS_FILE` pour les entrées clavier ;
 - `VICTORY_CAPTURE` et `VICTORY_CAPTURE_WORLD` pour les images ;
 - `VICTORY_BARYCENTRICS=0` et `VICTORY_FSR_FALLBACK=1` ;
-- un profil mémoire réduit et le garde VRAM.
+- `VICTORY_TEXTURE_DROP_MIPS=2`, `VICTORY_TEXTURE_BUDGET_MB=1024` et
+  `VICTORY_TEXTURE_AWAY_MS=8000` pour que le monde reste texturé ;
+- `VICTORY_WIDE_MERGE=1` et `VICTORY_MESH_BYTES_MB=8` ;
+- un garde VRAM à 9 Go.
+
+Un profil alternatif utilise l'upscaler temporel interne du jeu au lieu du fallback FSR4 :
+
+```bash
+VICTORY_PROFILE=own-upscaler scripts/run-headless-perf.sh mon-run
+```
+
+Il règle `VICTORY_OUTPUT=1280x720`, `VICTORY_RENDER_SCALE=0.75` et `VICTORY_UPSCALER=6` ; le titre
+rend alors 960x540 et présente en 1280x720. Les sites sont comparés octet par octet avant patch et
+laissés tels quels si le build du titre diffère.
 
 Le script contient des chemins propres à la machine de développement. Avant de l'utiliser ailleurs,
 adapter au minimum :

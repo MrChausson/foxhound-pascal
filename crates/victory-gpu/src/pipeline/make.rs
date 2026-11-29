@@ -29,6 +29,13 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// `VICTORY_PIPELINE_TRACE=1`: a line before and after each host pipeline's
+/// creation, to name the one a worker dies on.
+fn trace_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_TRACE").is_some_and(|v| v == "1"))
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -173,10 +180,18 @@ impl Pending {
     }
 
     fn make(&self) {
+        let trace = trace_pipelines();
+        if trace {
+            let shaders: Vec<_> = self.shaders.iter().map(|s| (s.stage, s.hash.as_str())).collect();
+            tracing::info!(key = %self.key, ?shaders, "pipeline: begin");
+        }
         self.made.get_or_init(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            if trace {
+                tracing::info!(key = %self.key, ok = made.is_some(), ms = began.elapsed().as_millis() as u64, "pipeline: end");
+            }
             made
         });
         let (lock, done) = &DONE;
@@ -552,6 +567,11 @@ fn workers() -> bool {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                // Wine/Proton's default stack is too small for the deepest
+                // shader structurisation: the worker died with
+                // STATUS_STACK_OVERFLOW while translating the world's
+                // compute programs (2026-11-29). Reserved, committed on use.
+                .stack_size(256 << 20)
                 .spawn(move || {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
@@ -562,6 +582,9 @@ fn workers() -> bool {
                         use windows::Win32::System::Threading::*;
                         let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
+                        let (mut low, mut high) = (0usize, 0usize);
+                        GetCurrentThreadStackLimits(&mut low, &mut high);
+                        tracing::info!(low, high, mb = (high.saturating_sub(low)) >> 20, "pipeline worker stack");
                     }
                     loop {
                         let p = next(screens_only);
