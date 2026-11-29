@@ -320,7 +320,12 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        unsafe {
+            // Engine settings first: they decide the sizes of the shadow and
+            // volumetric targets, which the output/render patches then see.
+            victory_loader::engine::apply_asked(image.base(), size);
+            victory_loader::resolution::apply_asked(image.base(), size);
+        }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
