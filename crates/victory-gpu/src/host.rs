@@ -10269,6 +10269,31 @@ impl Meter {
     }
 }
 
+/// What the two-plane composer does with the basic fallback's colour.
+/// `basic` is the fallback's own scene (linear HDR); the title's own display
+/// plane is already in the display's space. `VICTORY_TONEMAP=log|off` keeps
+/// the old curve or skips the mapping for A/B.
+fn display_tone(source: DXGI_FORMAT, swap: DXGI_FORMAT, basic: bool) -> crate::compose::Tone {
+    use crate::compose::Tone;
+    if !basic {
+        return Tone::None;
+    }
+    match std::env::var("VICTORY_TONEMAP").as_deref() {
+        Ok("off") => return Tone::None,
+        Ok("log") => return Tone::Log,
+        _ => {}
+    }
+    // Linear HDR sources the fallback can write: half/float, RGB9E5.
+    if !matches!(source.0, 2 | 10 | 26 | 67) {
+        return Tone::None;
+    }
+    if matches!(swap.0, 9..=14) {
+        Tone::NeutralLinear
+    } else {
+        Tone::NeutralSrgb
+    }
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
@@ -10309,6 +10334,18 @@ impl Host {
             };
             format
         };
+        let tone = display_tone(desc.Format, format, tone_map);
+        if tone != crate::compose::Tone::None {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    source = desc.Format.0,
+                    swap = format.0,
+                    ?tone,
+                    "tone mapping the basic fallback's display composite"
+                )
+            });
+        }
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
@@ -10424,7 +10461,7 @@ impl Host {
                         [(texture, base_fmt), (over, over_fmt)],
                         &back,
                         (width, height),
-                        tone_map,
+                        tone,
                     ) {
                         copy.close();
                         drop(back);
