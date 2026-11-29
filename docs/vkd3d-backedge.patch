@@ -1,0 +1,36 @@
+diff --git a/cfg_structurizer.cpp b/cfg_structurizer.cpp
+index 803df7f3..2a2348e6 100644
+--- a/cfg_structurizer.cpp
++++ b/cfg_structurizer.cpp
+@@ -663,6 +663,7 @@ bool CFGStructurizer::execution_path_is_single_entry_and_dominates_exit(CFGNode
+ 
+ void CFGStructurizer::flatten_subgroup_shuffles()
+ {
++	rewrite_multiple_back_edges();
+ 	recompute_cfg();
+ 
+ 	// Look for cases where shuffles happen inside small branches.
+@@ -758,6 +759,7 @@ void CFGStructurizer::flatten_subgroup_shuffles()
+ 
+ void CFGStructurizer::rewrite_auto_group_shared_barrier()
+ {
++	rewrite_multiple_back_edges();
+ 	recompute_cfg();
+ 
+ 	enum class Kind { None, Load, Store, Atomic };
+@@ -908,6 +910,7 @@ void CFGStructurizer::rewrite_auto_group_shared_barrier()
+ 
+ bool CFGStructurizer::rewrite_rov_lock_region()
+ {
++	rewrite_multiple_back_edges();
+ 	recompute_cfg();
+ 
+ 	// First, find all BBs that use ROV.
+@@ -2297,6 +2300,7 @@ void CFGStructurizer::fixup_loop_header_undef_phis()
+ {
+ 	auto &builder = module.get_builder();
+ 
++	rewrite_multiple_back_edges();
+ 	recompute_cfg();
+ 
+ 	// If the incoming value to the loop is undef, something is deeply wrong.
