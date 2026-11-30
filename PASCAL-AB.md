@@ -117,11 +117,12 @@ At **6,794 draws** (6,069.2 ms frame, 0.2 fps):
 At **3,460 draws** (651.8 ms frame, 1.5 fps): prepare 183.4 ms, GPU
 302.3 ms, copy-back 159.1 ms, rest ~7.0 ms.
 
-- Verdict: at the 6,794-draw frame the wall is **CPU/streaming/waits**
-  (4.70 s of 6.07 s), not the GPU (392 ms). At the lighter 3,460-draw frame
-  the GPU is the largest single part, but prepare + copy-back are 342 ms.
-  Further shader-only work cannot move the 6,000-draw frame much; the
-  measurement must fix host memory/streaming first.
+- Verdict: **keep** (measurement; no code): at the 6,794-draw frame the
+  wall is **CPU/streaming/waits** (4.70 s of 6.07 s), not the GPU (392 ms).
+  At the lighter 3,460-draw frame the GPU is the largest single part, but
+  prepare + copy-back are 342 ms. Further shader-only work cannot move the
+  6,000-draw frame much; the measurement must fix host memory/streaming
+  first.
 
 ## Step 3 — Ped wave64 prototype (`VICTORY_WAVE64_PED`)
 
