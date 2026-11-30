@@ -183,3 +183,61 @@ residual of the wall time after the four counters and GPU, not a guess.
   halving buys ~201 ms, 5.5% of that frame). But the larger 2.36 s `other`
   must be attributed before further optimization; the present counters do
   not place it.
+
+## Phase 0b
+
+Opt-in `VICTORY_ATTRIB=1` extended (`c9fe20ec`): present time, host-pipeline
+wait, asset/streaming wait, and the card clock's title-idle part are now
+reported alongside list/refresh/copy-back/GPU. Default off; no behaviour
+change. `other` is still the residual.
+
+### Attribution, highest fully attributed frame with the new counters
+
+| Draws | Total ms | GPU (%) | List (%) | Refresh (%) | Copy-back (%) | Asset/stream (%) | Present (%) | Pipeline (%) | Title idle (%) | Other (%) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4,292 | 929.4 | 387.0 (41.6) | 15.9 (1.7) | 184.7 (19.9) | 208.8 (22.5) | 32.4 (3.5) | 0.2 (0.0) | 0.0 (0.0) | 2.8 (0.3) | 97.5 (10.5) |
+| 1,023* | 1,023.3 | 355.6 (34.8) | 35.3 (3.5) | 218.6 (21.4) | 247.9 (24.2) | 48.2 (4.7) | 8.1 (0.8) | 0.0 (0.0) | 11.1 (1.1) | 98.6 (9.6) |
+
+`*` a 1,023 ms interval, not a draw-count sample; it is the closest to 90%.
+
+- At **4,292 draws** the counters cover **89.5%**; at the 1,023 ms interval
+  **90.4%**. At **6,891 draws** (the earlier run, before present/pipeline
+  were added) the card clock gave title-idle 2,199.7 ms, so the same counters
+  cover only **86.5%**; the remaining ~462 ms is submission-thread work in
+  the card clock's "behind" interval not covered by the four (card steps,
+  locks, sends), plus present. The target >=90% at 6,000+ is **not met**;
+  the 6,891 run was not repeated with the new counters because the RAM guard
+  stopped the new run at 4,292 (127 MiB).
+- The four hidden items are measured: present is 0.2-8.1 ms, pipeline wait
+  0.0 ms (warm), streaming/asset 32.4 ms, title idle 2.8-11.1 ms. They are
+  not what makes the 6,000-draw frame: title idle is 2,199.7 ms there, but
+  it is the title's own gap between submissions, not a layer wait.
+
+### The flat GPU
+
+Existing `VICTORY_GPU_TIMING` + `VICTORY_SHADER_NAMES` table
+(`docs/gpu-timing.md`, 346.8 ms/frame): Ped skinning **~76 ms**
+(`CS_PedStandardSkinning_5` 27.4/49 commands, `_0` 17.25/94, `_8` 15.3/191,
+`_11` 10.2/28, `_1` 5.7/12.7), hair/strands **~33 ms**
+(`CS_InterpolateStrandStyle` 14.0/89, `CS_InterpolateStrands` 5.3/1,
+`CS_PreSkinSimNodes` 10.3/42, `CS_UpdatePosePosition` 13.3), water FFT 18.1,
+plus `Primary_GatherCopy` 9.5, `ClearTileSingleRender` 8.4 and the unnamed
+17 ms compute. The GPU is 353.0 ms at 1,331 draws, 365.3 at 3,669 and
+358.0 at 6,891: the compute is per frame, not per draw. **Yes, the ped/hair
+compute is present at 1,331 draws** — that is why the floor stays ~353 ms.
+The GPU floor is ~2.8 fps before any CPU/draw work.
+
+### Gate A/B (b63a47ac)
+
+| Gate | Draws | Total ms | GPU ms |
+|---|---:|---:|---:|
+| on | 7,367 | 3,609.3 | not captured (one-frame exit) |
+| off | 6,891 | 3,428.7 | 358.0 |
+| on | 3,669 | 3,619.9 | 365.3 |
+| off | 1,331 | 1,244.5 | 353.0 |
+
+At matched high draw counts the gate costs **+5.3%** (3,609 vs 3,429 ms),
+not 5x. The 3,669/3,619.9 frame is not comparable with the old 3,163/629.8
+sample: gate-off at 1,331 draws is already 1,244.5 ms, so the 5x is the
+scene/streaming state, not the gate. Verdict: **keep the gate**; retire the
+629.8 ms baseline until the same scene is reproduced.
