@@ -9446,7 +9446,7 @@ impl Split {
 /// line, in every build: what its submissions spent where (the parts add up
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
-fn submit_split_line(frames: f64) {
+fn submit_split_line(frames: f64, frame_ms: f64, gpu_ms: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
@@ -9485,6 +9485,37 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    if std::env::var_os("VICTORY_ATTRIB").is_some() {
+        // Attribution of the same frame line's counters, opt-in only: the
+        // list phase (SPLIT[2]) split from the refreshes inside it
+        // (SPLIT[6]), the write-watch ask (SPLIT[8]), copy-back
+        // (COPY_BACK[0]), and the asset waits (texture remap waits plus
+        // new-memory mapping/residency waits). The rest is reported, not
+        // guessed: GPU wait/present and the other submission phases.
+        static LAST: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+        let (mapped, resident) = (MAPPED[1].load(Ordering::Relaxed), RESIDENT[1].load(Ordering::Relaxed));
+        let (dm, dr) = {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let d = (mapped.saturating_sub(last.0), resident.saturating_sub(last.1));
+            *last = (mapped, resident);
+            d
+        };
+        let asset = (crate::texture::REFRESH_WAITS[2].load(Ordering::Relaxed) as f64 / 1000.0
+            + (dm + dr) as f64 / 1000.0)
+            / frames;
+        let list = (ms[2] - ms[6]).max(0.0);
+        let refresh = (ms[6] - asset).max(0.0) + ms[8];
+        let back = COPY_BACK[0].load(Ordering::Relaxed) as f64 / 1000.0 / frames;
+        let other = frame_ms - gpu_ms - list - refresh - back - asset;
+        tracing::info!(
+            "attribution (VICTORY_ATTRIB=1): frame {frame_ms:.1} ms = GPU {gpu_ms:.1} + list {list:.1} + refresh {refresh:.1} + \
+             copy-back {back:.1} + asset-wait {asset:.1} + other {other:.1}; list phase {:.1}, refreshes inside {:.1}, \
+             write-watch ask {:.1}, prep all {all:.1}",
+            ms[2],
+            ms[6],
+            ms[8],
+        );
+    }
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(
@@ -11151,7 +11182,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
-        submit_split_line(frames);
+        submit_split_line(frames, ms, gpu);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
