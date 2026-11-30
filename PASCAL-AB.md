@@ -292,3 +292,29 @@ reference is now **929.4 ms / 4,292 draws** (gate off), with the gate-on
 3,669-draw case at 3,619.9 ms kept separately. `docs/gpu-timing.md` and
 `docs/findings.md` point at the new reference and say why the old one is
 gone.
+
+## HEAP_WARM
+
+The tree already has early descriptor-heap sync: `VICTORY_HEAP_SYNC_EARLY`
+(4 ms rounds, `descriptor.rs:383`), `begin_sync_heaps` (`:406`) and
+`VICTORY_HEAP_SYNC=all` (`descriptor/host.rs:4440`). None creates the host
+heap before first use: `Heap::host` still makes it on the first draw
+(`descriptor.rs:142`). The port therefore added `VICTORY_HEAP_WARM=1`
+(default off, commit `8b1e289b`): the first `sync_heaps` calls `Heap::host`
+and mirrors every title slot once. It logged **737,983 slots in 85-86 ms**.
+
+| Sample | Draws | Total ms | Refresh ms | GPU ms |
+|---|---:|---:|---:|---:|
+| Phase 0b reference (gate off) | 4,292 | 929.4 | 184.7 | 387.0 |
+| HEAP_WARM, steady frames | ~? | 961.6-1,030.3 | 198.8-289.0 | 242.4-274.7 |
+| HEAP_WARM, accepted world | 6,143 | 1,031.6 | not captured | not captured |
+
+The warm run did not produce a matched 4,292-draw frame: its first accepted
+world was 6,143 draws at 1,031.6 ms, and the 4,292 reference remains 929.4 ms
+with refresh 184.7. Per draw the warm frame is 0.168 ms vs 0.217 ms, but the
+scene is different; no matched gain. Refresh was not lower (198.8-289.0 vs
+184.7) and the load paid 85 ms to fill the heaps.
+
+Verdict: **revert**. The host heaps are warmed, but the steady refresh did not
+fall and no 4,292-draw A/B was reached; commit `05c77100` reverts it and the
+pre-warm binary is restored.
