@@ -2161,6 +2161,20 @@ pub(crate) fn room_percent() -> u64 {
     })
 }
 
+/// Whether the card has room for one more block of textures of `block`
+/// bytes: the card's whole use, with the block and what is kept for card
+/// copies and render targets, stays under the queue's line. The gate the
+/// texture pool asks before it grows (fxceless 2eade68, ported without its
+/// fuller log and ray-arena changes).
+#[cfg(windows)]
+pub(crate) fn block_room(memory: Option<[u64; 4]>, block: u64) -> bool {
+    let Some([budget, used, ..]) = memory else {
+        return true;
+    };
+    let kept = crate::shadow::card_room_kept() + targets_room_kept();
+    used + kept + block <= room_line(budget)
+}
+
 /// The line [`room`] weighs the card's use against, in bytes of a budget
 /// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
 /// [`line_for`] it.

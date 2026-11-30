@@ -49,6 +49,16 @@ fn texture_block() -> u64 {
     })
 }
 
+/// Whether a new texture block is made only while the card's real use,
+/// with the block and what is kept for later copies/targets, stays under
+/// the queue's line (`VICTORY_POOL_GATE=0`: grow whenever no block has
+/// room, as before). Ported in spirit from fxceless 2eade68; that commit
+/// did not apply to this tree.
+pub(crate) fn gate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GATE").is_none_or(|v| v != "0"))
+}
+
 /// Whether a piece is cut from the fullest block it fits in, not the first
 /// (`VICTORY_POOL_PACK=1`; off unless asked for): the emptiest blocks are
 /// left to drain, so that they go back whole ([`texture_block`]'s reason).
@@ -344,6 +354,21 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
+                // The texture pool's blocks are the card's memory: with the
+                // gate on, make one only while the card's real use leaves
+                // room for it (fxceless 2eade68). A texture that finds no
+                // block waits, showing its older view, instead of pushing
+                // the card past its line.
+                if self.block_size == 0
+                    && gate()
+                    && !crate::resource::block_room(
+                        crate::host::host().and_then(|h| h.video_memory()),
+                        self.size(),
+                    )
+                {
+                    self.retry_growth_at = now.saturating_add(500);
+                    return None;
+                }
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
