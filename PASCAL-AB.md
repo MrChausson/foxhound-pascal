@@ -152,3 +152,34 @@ At **3,460 draws** (651.8 ms frame, 1.5 fps): prepare 183.4 ms, GPU
 - Verdict: **revert** — no approximate lowering shipped, and the exact
   prototype is still blocked by the shared LDS write in the cyclic
   lane-branch region. Removed; the step 2 binary is restored.
+
+## Phase 0 — attribution
+
+Opt-in `VICTORY_ATTRIB=1` (default off, no behaviour change; `cfd12fb6` and
+the copy-back follow-up). The line is printed with the frame-rate line and
+uses the existing counters; no visual or shader change. `other` is the
+residual of the wall time after the four counters and GPU, not a guess.
+
+| Draws | Total ms | GPU ms (%) | List ms (%) | Refresh ms (%) | Copy-back ms (%) | Asset wait ms (%) | Other ms (%) | Four sum (%) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 3,669 | 3,619.9 | 365.3 (10.1) | 87.1 (2.4) | 401.5 (11.1) | 400.2 (11.1) | 4.0 (0.1) | 2,361.8 (65.2) | 892.8 (24.7) |
+| 6,891 | 3,428.7 | 358.0 (10.4) | 28.3 (0.8) | 188.9 (5.5) | 176.0 (5.1) | 15.6 (0.5) | 2,661.8 (77.6) | 408.8 (11.9) |
+| 1,331 | 1,244.5 | 353.0 (28.4) | 62.6 (5.0) | 351.9 (28.3) | 314.1 (25.2) | 39.7 (3.2) | 123.2 (9.9) | 768.3 (61.7) |
+
+- Highest reached: **7,367 draws**, world report 3,609.3 ms, one frame
+  (`VICTORY_EXIT_AFTER_WORLD_FRAMES=1`, `WORLD_MIN_DRAWS=6000`). The exit
+  hook runs before the 1 s attribution line, so that frame has no counter
+  line; the highest **fully attributed** frame is 6,891 draws above. The
+  RAM guard did not fire on the 7,367 run; it ended by the one-frame exit.
+- The four do **not** sum to the frame within 5% at 3,669/6,891 draws: 65%
+  and 78% are `other`. At 1,331 draws they cover 90.1% (other 9.9%). The
+  missing part is wall time outside the submission-side counters: present
+  and card-wait, streaming/pipeline stalls, and time between submissions.
+  The four measure work, not wall; at 3,669+ draws the frame is 3.4-3.6 s
+  and most of it is stalls. The 629.8 ms / 3,163-draw baseline was not
+  reproducible in these runs; the closest steady attributed frame was
+  1,244.5 ms at 1,331 draws.
+- Verdict: attack **descriptor mirroring/refresh** first (401.5 ms at 3,669;
+  halving buys ~201 ms, 5.5% of that frame). But the larger 2.36 s `other`
+  must be attributed before further optimization; the present counters do
+  not place it.
