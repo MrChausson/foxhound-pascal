@@ -82,6 +82,32 @@ So the hottest shader runs the slow 64-lane emulation, not two 32-lane host
 waves. The RHI fork's translator has the same `wave_local` at the same place;
 it is not a newer fix.
 
+## The exact wave-wide fallback (`VICTORY_WAVE_WIDE=1`)
+
+The translator's last exact form for a stuck wave64 compute program is
+`widen`: the per-lane branches around the wave operations are taken by the
+whole wave, at group barriers. Forced on for every program, the same stable
+profile gave **1.64 fps / 611 ms**, last frame 1.5 / 675, and **433 ms on the
+GPU** (against 305 ms with the default 64-lane form): the barriers cost more
+than the emulation they replace. No crash, but not the answer.
+
+The program's console group is **32 threads**, and the compute I/O says
+`threads: [32, 1, 1]`. A console wave64 therefore spans two console groups;
+a host wave32 cannot be one console wave without changing the cross-group
+values. The translator's dataflow check refuses exactly that (`a value that
+depends on the wave on some paths only`), and the local-wave forms still end
+at `wave 64`. This is not a missing flag: a 32-lane lowering here changes
+what the shader computes.
+
+## Outside this tree
+
+The public PC-port hub's C-6 workstream calls this **wave64-on-wave32** and
+lists it as a shared, measured risk (30+ GPU matrix in one project, 749
+programs at risk in another). The Five Star Recomp project translates every
+shader and still reports frames at "several a second"; the independent
+projects that boot this title are not at 30 fps either. The 1080 Ti's 32-lane
+subgroups are the common denominator, not a configuration mistake.
+
 ## What this means
 
 The card needs 305-347 ms of work a frame; 30 fps allows 33 ms. The CPU
