@@ -491,3 +491,65 @@ allocator (consecutive pages for buffers it reads); the layer cannot force
 it without changing what the title reads.
 
 Verdict: **no code change**; copy-back remains 208.8 ms at 4,292 draws.
+
+## Command-kind cost and batching
+
+From the diagnostics timing run (4,890 draws, 289.2 ms of noted card
+commands). Top 30 kinds by time; `us/command` is the card's time divided by
+its commands, not pure overhead:
+
+| # | Kind | cmds/frame | ms/frame | µs/cmd |
+|---:|---|---:|---:|---:|
+| 1 | mesh `f0c7efd2` + pixel `7d85c9ca` | 490 | 41.80 | 85.3 |
+| 2 | compute `90a0692a` (unnamed) | 3 | 19.03 | 6,343 |
+| 3 | compute `72f552f4` (unnamed) | 1 | 13.83 | 13,830 |
+| 4 | `CS_PedStandardSkinning_5` | 18 | 12.52 | 695.6 |
+| 5 | `CS_DepthCopy` | 3 | 12.51 | 4,170 |
+| 6 | compute `3cf39f44` (unnamed) | 42 | 10.49 | 249.8 |
+| 7 | compute `dd24ff46` (unnamed) | 3 | 10.05 | 3,350 |
+| 8 | mesh `7eefb872` + pixel `8c5512c9` | 32 | 9.24 | 288.8 |
+| 9 | `CS_PedStandardSkinning_8` | 74 | 7.56 | 102.2 |
+| 10 | alias copy | 77 | 6.62 | 86.0 |
+| 11 | `CS_SolvePerVertConstraint` | 22 | 5.89 | 267.7 |
+| 12 | `CS_InterpolateStrands` | 17 | 5.85 | 344.1 |
+| 13 | `CS_PedStandardSkinning_0` | 19 | 5.78 | 304.2 |
+| 14 | `CS_WavePerSplineConstraint_32` | 19 | 5.09 | 267.9 |
+| 15 | `CS_PedStandardSkinning_11` | 11 | 4.98 | 452.7 |
+| 16 | `GenerateShadowMasks_HairOnly` | 1 | 4.87 | 4,870 |
+| 17 | compute `82a2ad6d` (unnamed) | 1 | 4.62 | 4,620 |
+| 18 | `CS_InterpolateStrandStyle` | 19 | 4.15 | 218.4 |
+| 19 | indirect `Gather_Classified` | 1 | 3.49 | 3,490 |
+| 20 | compute `21d27f78` | 7 | 3.10 | 442.9 |
+| 21 | `CS_PedStandardSkinning_9` | 6 | 3.09 | 515.0 |
+| 22 | compute `098fc28e` | 11 | 2.47 | 224.5 |
+| 23 | `CS_PedStandardSkinning_1` | 26 | 2.46 | 94.6 |
+| 24 | compute `b2b782b5` | 15 | 2.35 | 156.7 |
+| 25 | compute `0e45e59e` | 7 | 2.26 | 322.9 |
+| 26 | compute `8080af82` | 13 | 2.16 | 166.2 |
+| 27 | compute `da1656ad` | 17 | 1.97 | 115.9 |
+| 28 | compute `ae83305f` | 2 | 1.94 | 970.0 |
+| 29 | compute `14264103` | 1 | 1.86 | 1,860 |
+| 30 | compute `4115dd63` | 22 | 1.80 | 81.8 |
+
+Top 30 = **213.83 ms in 980 commands**; the other 908 kinds hold
+**75.4 ms** in ~4,742 commands (small indirect/mesh/compute). The 30 kinds
+are 30 different pipelines, so a batched path can only collapse commands
+within a kind, not all into one.
+
+Per-command evidence: the cheapest high-count kinds are **3.3 µs** (512
+indirect mesh commands, 1.68 ms) and **6.1 µs** (221 compute `e30970f1`,
+1.34 ms). The Phase 0b list translation is **15.9 ms for 4,292 draws**
+(~3.7 µs/draw); descriptor mirroring is 722 changed pages / 1.15M slots /
+5,583 new records a frame; 588 indirect executions could be joined but
+`VICTORY_INDIRECT_MERGE` is off.
+
+Merging the top 30 kinds into 30 batches removes **950 command boundaries**:
+at 3.3-6.1 µs each, **3.1-5.8 ms** of card time, plus ~3.5 ms of the list
+translation's per-command work — a **~7-9 ms/frame upper bound**, not the
+118/75 ms of shader work. The 41.80 ms mesh pair is 490 draws of shader work;
+batching it saves its command boundaries, not its 41.8 ms. The real batching
+wins are the 512 indirect mesh commands (1.68 ms) and 221 `e30970f1`
+dispatches (1.34 ms), not the heavy compute.
+
+Verdict: **measurement only, no code change**; a batched path would buy at
+most ~7-9 ms at 4,890 draws, while the 213.8 ms top-30 is shader work.
