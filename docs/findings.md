@@ -195,3 +195,13 @@ was measured against the two-barrier form: per ped-skinning dispatch 0.52-0.60
 ms against 0.55 ms, within noise; the lower total came from fewer commands in
 the scene. It stays opt-in. The 64-lane work itself (~0.55 ms a dispatch) is
 the cost, not the second barrier.
+
+## The clamp and the missing mesh records (2026-11-30)
+
+The indirect clamp needs `RWByteAddressBuffer` methods the system compiler
+lacks, and the COM DXC returns `0x80004005` in this prefix. The official
+`dxc.exe` CLI works: `dxc::compile` now tries it first. The visible base went
+from ~4,000 to 6,605 draws (the mesh records run), 1.57/639 to 1.34/748 ms;
+the RHI went from 787 black draws to 6,655 with a visible 3D scene. The
+character is still dotted (wave64 ped skinning/left-out shaders). See
+[`gpu-timing.md`](gpu-timing.md).

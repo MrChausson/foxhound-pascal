@@ -178,7 +178,7 @@ fn system(source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<
 /// Compiles with DXC: the same source as shader model 6.0 (5.1 is the
 /// oldest profile DXC knows, and 6.0 takes everything 5.1 does), root
 /// signature inside.
-fn dxc(source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
+fn dxc_com(source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
     type Create = unsafe extern "system" fn(
         *const GUID,
         *const GUID,
@@ -236,6 +236,66 @@ fn dxc(source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>
                 .to_vec();
         sign(library, &mut bytes)?;
         Ok(bytes)
+    }
+}
+
+/// The command-line compiler beside the DLL: the official `dxc.exe` works
+/// under Wine where the COM `IDxcCompiler3::Compile` returns E_FAIL, and
+/// the system compiler has no `RWByteAddressBuffer` methods for the clamp.
+fn cli(source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
+    use std::process::Command;
+    let dir = std::env::var_os("VICTORY_DXC").map(PathBuf::from).or_else(|| {
+        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    });
+    let Some(dir) = dir else {
+        return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "no DXC folder"));
+    };
+    let dir = if dir.is_dir() { dir } else { dir.parent().map(|d| d.to_path_buf()).unwrap_or(dir) };
+    let exe = dir.join("dxc.exe");
+    if !exe.is_file() {
+        return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "no dxc.exe beside dxcompiler.dll"));
+    }
+    let profile = match target.strip_suffix("_5_1") {
+        Some(kind) => format!("{kind}_6_0"),
+        None => target.to_string(),
+    };
+    let pid = std::process::id();
+    let n = CLI_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let src = std::env::temp_dir().join(format!("victory-dxc-{pid}-{n}.hlsl"));
+    let out = std::env::temp_dir().join(format!("victory-dxc-{pid}-{n}.dxil"));
+    std::fs::write(&src, source).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("dxc source: {e}")))?;
+    let output = Command::new(&exe)
+        .arg("-T").arg(&profile)
+        .arg("-E").arg(entry)
+        .arg("-O3")
+        .arg("-Fo").arg(&out)
+        .arg(&src)
+        .output()
+        .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("dxc.exe: {e}")))?;
+    if !output.status.success() {
+        let text = String::from_utf8_lossy(&output.stderr);
+        tracing::warn!("dxc.exe: {} {text}", output.status);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+        return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "dxc.exe failed"));
+    }
+    let bytes = std::fs::read(&out).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("dxc output: {e}")))?;
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&out);
+    Ok(bytes)
+}
+
+static CLI_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The command line first: on this Wine prefix the COM compile returns
+/// E_FAIL for every shader, while the official dxc.exe compiles them.
+fn dxc(source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
+    match cli(source, entry, target) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            tracing::info!(error = %e, entry, target, "dxc.exe failed: trying the COM compiler");
+            dxc_com(source, entry, target)
+        }
     }
 }
 

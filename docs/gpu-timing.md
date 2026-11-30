@@ -181,3 +181,37 @@ The per-dispatch cost (~0.55 ms, 52 dispatches = ~28.5 ms) is the actual work
 of the 64-lane form; removing a barrier does not change it. A full group-wave
 port may improve correctness on the ped/hair programs, but the measurements
 give no reason to expect it to close the ~10x GPU gap.
+
+## The indirect clamp and the missing mesh records (2026-11-30)
+
+The title's indirect and emulated-mesh draws need the argument clamp. Its HLSL
+uses `RWByteAddressBuffer` methods (`InterlockedOr`, `Load`, `InterlockedAdd`);
+the system compiler under Wine (vkd3d-shader) supports none of them, and the
+COM `IDxcCompiler3::Compile` in `dxc.rs` returns `0x80004005` for every shader
+in this prefix. The clamp was therefore `None`, and every indirect record was
+dropped: `3,419` kind-10 mesh records a frame in the RHI, and the visible base
+stopped at ~4,000 draws.
+
+`dxc::compile` now tries the official **`dxc.exe`** from
+`VICTORY_DXC` first (DirectXShaderCompiler v1.9.2609, `dxc_2026_09_29.zip`,
+`bin/x64/dxc.exe` + `dxcompiler.dll` + `dxil.dll`, installed beside the game
+binary with the console DLLs backed up as `*.console-20261130`). The CLI
+compiles the clamp; `make_from` in the RHI got the same fallback. The DXC COM
+path remains as the second try.
+
+Verified on the visible profile:
+
+| | before | after |
+|---|---:|---:|
+| draws/frame | ~4,000 | **6,605** |
+| indirect clamp | `None`, records dropped | compiled |
+| world stable | 1.57 fps / 639 ms | 1.34 fps / 748 ms |
+| capture | missing geometry | lamps, bench, trees, more of the scene |
+
+The mesh records are the missing geometry, so the ~15% cost is the price of
+the correct draw set. The character is still dotted: that is the wave64 ped
+skinning and the shaders left out, not the clamp.
+
+The RHI run with the same fix went from 787 black draws to **6,655 draws**
+with a dark but visible 3D scene (tower, fence), 1.0 fps / 1,014 ms last
+frame; the 3D-black stage is closed.
