@@ -628,3 +628,34 @@ The 10-minute goal is **not met**; the run never reached the world.
 Verdict: **revert the trims as a RAM-wall fix** (they remain opt-in, but do
 not complete a 10-minute run); the 10-minute/long-session path is still
 blocked by host memory.
+
+## Native depth-prepass prototype: blocked at the input
+
+Target: replace the mesh fallback depth prepass (`f0c7efd2` + `7d85c9ca`,
+**41.80 ms / 490 commands = 85.3 µs/draw**) with a 32-lane cull/expand pass
+plus one or a few indirect depth-only draws.
+
+The tree has no native meshlet/vertex input to expand. The fallback path
+(`draw.rs::dispatch_mesh_fallback`, `indirect_mesh_fallback`) only has the
+**translated** console mesh program (`MeshFallback.compute`), its translated
+fallback vertex shader, and the output rings (`u0` 8 dwords/vertex, `u1`
+indices, `u2` primitives). The title's input buffers and their record layout
+are root descriptors consumed inside that translated shader; the layer never
+decodes them. `docs/native-path.md` describes the desired cull/expand, but
+the actual meshlet/vertex format (stride, indices, per-group records) is not
+in the tree, the cache or the docs.
+
+A prototype that only replaces the final draw would still run the console
+mesh compute, so it cannot answer the gate and is not the requested “no
+console translation, no mesh fallback”. Implementing the real native pass
+requires reverse-engineering the title's meshlet input layout from the
+translated mesh program and its bound buffers — a separate project, not a
+flag in this layer.
+
+Gate: **not met / not measurable**. There is no 3x-cheaper measurement;
+85.3 µs/draw is the current translated mesh-compute plus draw. **30 fps is
+not reachable on this layer through this route** until that input format is
+decoded and a native cull/expand exists; no code was shipped.
+
+Verdict: **revert/no code**; the native-depth prototype is blocked on the
+missing title meshlet format, not on a tuning or command-overhead limit.
