@@ -82,6 +82,18 @@ fn leave_out() -> &'static [String] {
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    // `VICTORY_SHADER_NAMES=1`: the container's program name for every
+    // compute shader, once, so a timing run's hashes can be read.
+    if std::env::var_os("VICTORY_SHADER_NAMES").is_some() {
+        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(std::collections::HashSet::new);
+        for s in shaders {
+            if s.stage == "compute" && seen.insert(s.hash.clone()) {
+                tracing::info!(hash = %s.hash, name = %s.name(), "shader name");
+            }
+        }
+    }
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }

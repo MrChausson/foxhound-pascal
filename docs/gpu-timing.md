@@ -1,0 +1,101 @@
+# Where the frame's GPU time goes (GTX 1080 Ti, stable profile)
+
+The stable frame is 1.5-1.7 fps (600-660 ms). The CPU side has been the
+subject of the ring/port/guard work; this is the card's side. Run with:
+
+```sh
+VICTORY_EXIT_AFTER_WORLD_FRAMES=2 \
+VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1 VICTORY_WORLD_MAX_MS=30000 \
+scripts/measure.sh gpu-timing VICTORY_WORLD_MIN_DRAWS=4000
+```
+
+`VICTORY_GPU_TIMING` sends each list on its own and timestamps every noted
+command (`VICTORY_D3D12_DRED` supplies the notes). It is slower than a normal
+run, but the ranking is the card's own. `VICTORY_WORLD_MAX_MS` raises the
+800 ms world gate so those slower frames can be accepted; the report then
+still times only accepted frames.
+
+## The ranking (346.8 ms/frame on the card)
+
+| Kind | ms/frame | commands/frame |
+|---|---:|---:|
+| dispatch | **237.5** | 2,147 |
+| indirect | 53.9 | 6,260 |
+| mesh | 48.5 | 509 |
+| alias copy | 4.0 | 83 |
+| the rest | ~3 | — |
+
+The raster/mesh path is not the limit. The compute dispatches are, and they
+are character work. The heaviest compute programs, named from the shader
+containers (`VICTORY_SHADER_NAMES=1`; the `.cdxil` files carry the same
+names):
+
+| Shader | ms/frame | commands |
+|---|---:|---:|
+| CS_PedStandardSkinning_5 | 27.4 | 49 |
+| CS_InverseFFT_Y (water) | 18.1 | 4 |
+| CS_PedStandardSkinning_0 | 17.25 | 94 |
+| (unnamed, 25 KB) `82a2ad6d07417d36` | 17.0 | 4 |
+| CS_PedStandardSkinning_8 | 15.3 | 191 |
+| CS_InterpolateStrandStyle (hair) | 14.0 | 89 |
+| CS_PreSkinSimNodes | 10.3 | 42 |
+| CS_PedStandardSkinning_11 | 10.2 | 28 |
+| CS_Primary_GatherCopy | 9.5 | 1 |
+| CS_ClearTileSingleRender | 8.4 | 1 |
+| CS_UpdatePosePosition | 7.2 + 6.1 | 12.7 + 6 |
+| CS_PedStandardSkinning_1 | 5.7 | 12.7 |
+| CS_InterpolateStrands (hair) | 5.3 | 1 |
+| CS_ComputeMinMax | 5.3 | 1 |
+
+Ped skinning alone is ~76 ms, hair/strands ~33 ms, pose updates ~13 ms and
+the water FFT 18 ms. The rest of the dispatches are smaller.
+
+## What was tried and what it did
+
+- **Leave out `24f989b98dcb03f0` (PedStandardSkinning_5)**: stable 2.06 fps /
+  486 ms (against 1.57 / 639), but pedestrian characters lose their skinning.
+  Not acceptable for a functional game.
+- **Leave out hair/strand + the unnamed 17 ms compute**: 1.59 fps / 627 ms,
+  last frame 1.7 / 591, GPU 276 ms. Within noise: cosmetic, no real gain.
+- **Small-object cull 4.0**: 1.57 fps / 635 ms, more draws, no gain.
+- **`VICTORY_BARRIER_TEST=both`**: 1.66 fps / 602 ms; 714 barrier-group waits
+  removed but the GPU time did not fall, and it is unsafe. The waits are not
+  the limit.
+- **Render scale 0.5** (853x480 -> 1280x720): GPU did not fall (145 ms against
+  127 ms in that sample). The work is not pixel-bound.
+
+## Why the skinning is slow
+
+The console skinning programs use wave64. On the 32-lane GTX 1080 Ti the
+translator keeps 64-lane waves for them: with `VICTORY_WAVE_WHY=1` the
+retries report:
+
+```
+WAVE64-SHADER digest=[c4, 0b, d9, 53, ...]
+WAVE64-RETRY without early-outs: wave Some(64)
+WAVE64-RETRY without skips: a wave reduction where not every lane runs is not supported
+WAVE64-RETRY local waves: not the allocation idiom at 0x75c: a value that depends on the wave on some paths only
+WAVE64-RETRY local waves (APPROXIMATE, any mask): wave Some(64)
+```
+
+So the hottest shader runs the slow 64-lane emulation, not two 32-lane host
+waves. The RHI fork's translator has the same `wave_local` at the same place;
+it is not a newer fix.
+
+## What this means
+
+The card needs 305-347 ms of work a frame; 30 fps allows 33 ms. The CPU
+copies/ring/port/guards cannot close a 10x GPU gap. The next project is
+either:
+
+1. a correct/fast 32-lane lowering for the wave64 cross-lane operations in
+   the skinning/hair compute (the biggest single lever, ~76-130 ms), or
+2. a native PC renderer that does not emulate console wave64/mesh/XG
+   features (the RHI branch), or
+3. a much lower-fidelity mode that removes the character/hair simulation,
+   which is no longer "95% correct".
+
+The title's settings object also differs between Series S and Series X in 41
+u32 fields (Series X uses 1/2/3 where S uses 0/1); `VICTORY_CONSOLE_PROFILE`
+selects the profile and `VICTORY_SETTINGS_DUMP` writes the object. The fields
+are unlabelled, so this is for a later mapping.

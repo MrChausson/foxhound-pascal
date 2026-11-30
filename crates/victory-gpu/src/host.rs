@@ -10077,6 +10077,13 @@ impl Meter {
         let min = *MIN.get_or_init(|| {
             std::env::var("VICTORY_WORLD_MIN_DRAWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3_000)
         });
+        // `VICTORY_WORLD_MAX_MS` (800 by default): a frame longer than this
+        // is a load or streaming stall. Timing runs send every list on its
+        // own, and raise it so their slower frames can still be measured.
+        static MAX_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let max_ms = *MAX_MS.get_or_init(|| {
+            std::env::var("VICTORY_WORLD_MAX_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(800)
+        });
         let drawn = crate::draw::drawn();
         let this = drawn.saturating_sub(LAST.swap(drawn, Relaxed));
         // The interval since the present before this one. A frame the probe
@@ -10085,7 +10092,7 @@ impl Meter {
         // accepted frames (the old code timed the wall clock, and a 68 s
         // stall after the first accepted frame became part of the report).
         let gap = self.last.elapsed();
-        if LAST_PRESENT_BLACK.load(Relaxed) || this < min || gap > std::time::Duration::from_millis(800) {
+        if LAST_PRESENT_BLACK.load(Relaxed) || this < min || gap > std::time::Duration::from_millis(max_ms) {
             FRAMES.store(0, Relaxed);
             ACCEPTED_NS.store(0, Relaxed);
             return;

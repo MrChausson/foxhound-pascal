@@ -168,7 +168,8 @@ fi
 
 # Run through cmd.exe so the title's log is written inside the prefix where
 # it can be read from the host, instead of being swallowed by gamescope.
-printf '@echo off\r\ncd /d Z:\\run\\media\\faster\\gta6\\GTA6\\GTA6.Xbox.v1.0.2.1-CYBERLEEK\r\nS:\\victory\\victory.exe run "Z:\\run\\media\\faster\\gta6\\GTA6\\GTA6.Xbox.v1.0.2.1-CYBERLEEK\\game_scarlett_master.exe" --execute --console series-s > C:\\v-run.log 2>&1\r\necho %%ERRORLEVEL%% > C:\\v-run.exit\r\n' > "$WINEPREFIX/pfx/drive_c/v-run.cmd"
+console_profile=${VICTORY_CONSOLE_PROFILE:-series-s}
+printf '@echo off\r\ncd /d Z:\\run\\media\\faster\\gta6\\GTA6\\GTA6.Xbox.v1.0.2.1-CYBERLEEK\r\nS:\\victory\\victory.exe run "Z:\\run\\media\\faster\\gta6\\GTA6\\GTA6.Xbox.v1.0.2.1-CYBERLEEK\\game_scarlett_master.exe" --execute --console %s > C:\\v-run.log 2>&1\r\necho %%ERRORLEVEL%% > C:\\v-run.exit\r\n' "$console_profile" > "$WINEPREFIX/pfx/drive_c/v-run.cmd"
 
 # Stop the run before the card's memory fills: a hard hang here rebooted
 # the PC at 11.1 GiB used.

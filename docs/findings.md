@@ -173,3 +173,14 @@ Its graphics settings object (the one that holds the frame rate) differs between
 38 fields: levels of 1 to 3 on Series X where Series S has 0 or 1, one scale of 1.0 against 0.8, the output size.
 `VICTORY_SETTINGS_DUMP` writes them out; `VICTORY_SETTINGS_SET` sets single ones, for finding which of them a
 lighter profile at the Series X output size could use.
+
+# GPU timing on Pascal (2026-11-30)
+
+The stable frame is GPU-bound: with `VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1`
+the card spends 237.5 ms in compute dispatches, 53.9 in indirect and 48.5 in
+mesh a frame (346.8 ms total). The heaviest programs are pedestrian skinning
+(~76 ms), hair/strand simulation (~33 ms), pose updates (~13 ms) and the water
+FFT (18 ms). Dropping the top skinning program gives 2.06 fps but breaks the
+characters; dropping hair is within noise. The accounting, the named
+programs, the wave64 retries and the experiments are in
+[`gpu-timing.md`](gpu-timing.md).

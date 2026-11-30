@@ -74,6 +74,32 @@ pub(crate) struct Shader {
     mesh_over_limit: OnceLock<bool>,
 }
 
+impl Shader {
+    /// The program name the container carries (the first `CS_`/`PS_`/...
+    /// entry string), for `VICTORY_SHADER_NAMES`: the cache's `.cdxil` files
+    /// show the same names, but the heavy programs a timing run names by
+    /// hash are not all in the precompiled set.
+    pub(crate) fn name(&self) -> String {
+        const PREFIXES: [&[u8]; 8] = [b"CS_", b"PS_", b"VS_", b"MS_", b"AS_", b"GS_", b"HS_", b"DS_"];
+        let c = &self.container;
+        let mut i = 0;
+        while i + 8 < c.len() {
+            if PREFIXES.iter().any(|p| c[i..].starts_with(p)) {
+                let end = c[i..]
+                    .iter()
+                    .position(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+                    .unwrap_or(80)
+                    .min(80);
+                if end >= 8 {
+                    return String::from_utf8_lossy(&c[i..i + end]).into_owned();
+                }
+            }
+            i += 1;
+        }
+        String::new()
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
