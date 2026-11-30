@@ -1815,7 +1815,24 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+            // A console wave64 program whose group holds at most 32 threads has no
+            // lanes 32..63: the group is the whole live wave, and every cross-lane
+            // operation (v_mbcnt, readlane, ballots, LDS) stays inside those 32
+            // lanes. Pin it to 32 instead of splitting it into two host waves with
+            // barriers (the rule Five Star Recomp's shader-waves.md states as
+            // "a wave64 program whose group has at most 32 threads is pinned to 32
+            // lanes, since lanes 32..63 never exist"). A group of 33..64 keeps the
+            // 64-lane path below.
+            // `VICTORY_WAVE_PIN32=1`: opt-in (the stable profile keeps the old form).
+            // Five Star Recomp's rule for a one-console-wave group of at most 32
+            // threads; the ped-skinning wrapper here is group 64 and is untouched.
+            let pin32 = std::env::var_os("VICTORY_WAVE_PIN32").is_some_and(|v| v == "1");
+            if pin32 && wave == 64 && host_max_wave() == 32 && group <= 32 {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!("WAVE64-PIN group={group} wave=64 -> 32");
+                }
+                wave = 32;
+            } else if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")

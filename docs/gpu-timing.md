@@ -125,3 +125,33 @@ The title's settings object also differs between Series S and Series X in 41
 u32 fields (Series X uses 1/2/3 where S uses 0/1); `VICTORY_CONSOLE_PROFILE`
 selects the profile and `VICTORY_SETTINGS_DUMP` writes the object. The fields
 are unlabelled, so this is for a later mapping.
+
+## The group-size pin and the form the wrapper needs
+
+Five Star Recomp's public `docs/shader-waves.md` states the rule this port
+was missing: *a wave64 compute program whose group has at most 32 threads is
+pinned to 32 lanes, since lanes 32..63 never exist*. `VICTORY_WAVE_PIN32=1`
+implements that pin in `lower.rs` (opt-in; the stable profile keeps the old
+form). A boot with it logs **53 pinned programs** (groups 1, 25 and 32) and
+no crash; the stable sample is 1.53 fps / 655 ms against 1.57 / 639, within
+noise. It does **not** touch the pedestrian skinning: that program's wrapper
+is `group=64` (`WAVE64-WHY group=64 lds=true [LDS in a group over 32, ...]`),
+one console wave made of two 32-thread halves, so the pin's `group <= 32`
+condition is false.
+
+The form that program needs is the **one-console-wave group-wave variant**,
+which Five Star implements as `HlslTranslator.GroupWaveVariant` with
+`VW_GROUP_WAVE` (GPL-3.0, `src/FiveStar.Shaders/Translation/` and
+`docs/shader-waves.md`): the group runs as the wave, every wave operation
+stores to groupshared memory, passes one barrier and reads back (lane masks
+with `InterlockedOr`). It is right on any hardware wave size because the
+group is one console wave. The same document warns that some one-wave
+group-wave forms broke the strand hair and the figure in the prologue on an
+RTX 4090, so the ped/hair programs must be validated one by one.
+
+That port is the next concrete translator project: implement the group-wave
+form in our emitter (or adapt Five Star's HLSL form with its notices), enable
+it for `CS_PedStandardSkinning*` and the strand programs, compare a capture
+and the stable frame. The `0x75c` "value that depends on the wave on some
+paths only" and the `0x7e0`/`0x2010` refusals are the operations that form
+has to carry.

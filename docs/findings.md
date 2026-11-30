@@ -184,3 +184,8 @@ FFT (18 ms). Dropping the top skinning program gives 2.06 fps but breaks the
 characters; dropping hair is within noise. The accounting, the named
 programs, the wave64 retries and the experiments are in
 [`gpu-timing.md`](gpu-timing.md).
+
+The group-wave variant for one-console-wave programs (Five Star Recomp's
+`VW_GROUP_WAVE`) is the missing form for the group-64 ped-skinning wrapper;
+the group-size pin (`VICTORY_WAVE_PIN32=1`) only covers groups of at most 32
+threads and is neutral in the stable sample. See `gpu-timing.md`.
