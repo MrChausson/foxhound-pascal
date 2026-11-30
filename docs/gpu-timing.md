@@ -215,3 +215,45 @@ skinning and the shaders left out, not the clamp.
 The RHI run with the same fix went from 787 black draws to **6,655 draws**
 with a dark but visible 3D scene (tower, fence), 1.0 fps / 1,014 ms last
 frame; the 3D-black stage is closed.
+
+## Host memory: the desktop OOM (2026-11-30)
+
+The desktop crash was not VRAM. The kernel log shows:
+
+```
+kswapd0 invoked oom-killer ...
+Out of memory: Killed process 1795330 (main)
+  total-vm:72655944kB, anon-rss:315596kB, file-rss:6439308kB
+free:49664kB ... zspages:5460800kB ... Free swap = 17928060kB
+```
+
+The card guard was green; the host's 32 GiB ran out (49 MB free, 5.4 GB in
+zswap). The RT-shadow/BVH experiment (0.2 fps, 4.6 s frames, 1.9 s preparing,
+1.1 s copying back) was the run that exhausted it. The long 20-frame world
+run was terminated during loading afterwards (158 draws, 5 GB card), before
+it could settle.
+
+Both headless runners now stop the game when `MemAvailable` falls below
+`VICTORY_RAM_KILL_MB` (2 GiB by default), beside the VRAM guard. A run that
+needs more host memory than the machine has is stopped instead of taking the
+desktop with it.
+
+## The stipple is texture streaming
+
+The dotted character and trees remain with the ped-skinning program left out
+(`leave-24f-cap`) and with the RT shadow/BVH path on (`rt-shadows`). The
+visible log at the same time says:
+
+```
+textures picked by index: 29,116 uploaded so far (1,043 MB),
+  14,917 waiting, 2,780 passed over unmapped
+```
+
+The dots are the waiting textures' placeholder, not the wave64 skinning and
+not the RT shadow mask. At 1.3 fps the stream cannot catch up in the three
+world frames the benchmark keeps; the card (10.8 GB of 11 GB) and the host
+(32 GB, OOM under the RT load) are at their limits.
+
+The RT-shadow/BVH path is not usable on this machine: 0.2 fps, 4.6 s frames,
+and the host OOM. The stable profile stays at 1.34 fps / 748 ms, 6,605 draws;
+the RHI at 1.0 fps / 1,014 ms, 6,655 draws.

@@ -205,3 +205,13 @@ from ~4,000 to 6,605 draws (the mesh records run), 1.57/639 to 1.34/748 ms;
 the RHI went from 787 black draws to 6,655 with a visible 3D scene. The
 character is still dotted (wave64 ped skinning/left-out shaders). See
 [`gpu-timing.md`](gpu-timing.md).
+
+## Host OOM and the texture stipple (2026-11-30)
+
+The desktop crash was a host OOM (`Out of memory: Killed process main`,
+49 MB free, 5.4 GB zswap), not VRAM; the RT-shadow/BVH experiment (0.2 fps,
+4.6 s frames) caused it. The runners now stop below 2 GiB `MemAvailable`
+(`VICTORY_RAM_KILL_MB`). The dotted character/trees persist without the ped
+skinning and with RT shadows, while 14,917 textures wait and 29,116 are
+uploaded: the stipple is texture streaming, not the wave64 skinning or RT.
+The 32 GB host / 11 GB card are at their limit. See `gpu-timing.md`.

@@ -182,6 +182,16 @@ watch_vram() {
             pkill -f 'gamescope --backend headless' 2>/dev/null || true
             return
         fi
+        # The desktop crashed on 2026-11-30 with the kernel OOM killer (49 MB
+        # free, 5.4 GB in zswap) while the VRAM guard was green. Stop before
+        # the host runs out: MemAvailable, the kernel's own reclaimable figure.
+        avail=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
+        if [ -n "$avail" ] && [ "$avail" -lt "${VICTORY_RAM_KILL_MB:-2048}" ]; then
+            echo "VIctory: host RAM available ${avail} MiB < ${VICTORY_RAM_KILL_MB:-2048} MiB: stopping the run" >&2
+            pkill -f 'victory.exe run' 2>/dev/null || true
+            pkill -f 'gamescope --backend headless' 2>/dev/null || true
+            return
+        fi
         sleep 0.5
     done
 }
