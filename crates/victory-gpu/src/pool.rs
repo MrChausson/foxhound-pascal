@@ -114,7 +114,22 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+/// `VICTORY_HEAP_POOL_TRIM=1` or `VICTORY_TRIM_IDLE_RINGS=1`: keep only
+/// [`SPARE`] empty blocks per pool, not [`SPARE_KEPT`], so the once-a-second
+/// sweep gives the rest back (El1xr's HEAP_POOL_TRIM). Off by default.
+fn trim_heaps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        ["VICTORY_HEAP_POOL_TRIM", "VICTORY_TRIM_IDLE_RINGS"]
+            .iter()
+            .any(|n| std::env::var_os(n).is_some_and(|v| v == "1"))
+    })
+}
+
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    if trim_heaps() {
+        return SPARE;
+    }
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,

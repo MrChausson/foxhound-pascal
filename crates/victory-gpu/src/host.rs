@@ -462,6 +462,15 @@ fn sweep() {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    // `VICTORY_TRIM_IDLE_RINGS=1`: spare list scratch chunks are host memory
+    // too; release them every 5 s even when the host is not yet pressured.
+    if std::env::var_os("VICTORY_TRIM_IDLE_RINGS").is_some_and(|v| v == "1") {
+        static LAST_TRIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last = LAST_TRIM.load(Ordering::Relaxed);
+        if now >= last + 5000 && LAST_TRIM.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            trim_spare_chunks();
+        }
+    }
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
