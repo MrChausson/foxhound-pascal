@@ -458,3 +458,36 @@ the current 41.80 ms / 490 draws.
 
 Verdict: **documentation only, no code change**; keep the document, no
 runtime A/B was run.
+
+## Copy-back allocation: why the 369 buffers cannot be one region
+
+`VICTORY_INPLACE=2` already opens what it can: 71 windows / 336 MB and
+3,600 title buffers / 67 MB. The copy-back stays **219.5 ms / 35.5 MB** at
+3,670 draws because 1,084 ranges are turned down: 703 not committed whole,
+**369 not one region**, 12 not read-write.
+
+The 369 are title buffers whose pages are mapped in several section views,
+so `inplace::committed_whole` (`VirtualQuery`) sees several regions. The
+layout is not chosen by a D3D12 call: it is decided before D3D12 by
+`XMemVirtualAlloc` (`crates/victory-hle/src/modules/xmem.rs:87`), which
+makes a 64 KiB **placeholder** for `PAGES_64K`, and by
+`XMemMapPhysicalPages` / `XMemMapPhysicalPagesScatter`
+(`xmem.rs:1250/1319`), which maps the title's chosen physical-page numbers
+through `MapViewOfFile3` one run of consecutive section slices at a time.
+`ID3D12Device::CreateCommittedResource` (device slot 0xd8) and
+`CreateCommittedResourceX` (0x260) only make the layer's host copies; they
+never own the title's CPU pages, so they cannot make those pages one
+region.
+
+Making the 369 contiguous at allocation time would require the HLE to
+replace the title's page pool with a single committed private allocation
+and copy the section pages into it. That breaks the title's aliasing,
+decommit and view semantics (`XMemMapPhysicalPages` maps and unmaps views
+over placeholders) and the layer does not know at `XMemVirtualAlloc` which
+buffers will later be read back. D3D12 has no managed resource for title
+CPU memory and a persistent mapping is not available for a custom heap
+made of scattered pages. The only safe fix is in the title's physical-page
+allocator (consecutive pages for buffers it reads); the layer cannot force
+it without changing what the title reads.
+
+Verdict: **no code change**; copy-back remains 208.8 ms at 4,292 draws.
