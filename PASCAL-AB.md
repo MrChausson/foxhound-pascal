@@ -706,3 +706,54 @@ the descriptor/list/staging pools.
 Verdict: **measurement only, keep no code change**; the guard death is
 attributable to shared card memory + host textures + page cache, not a
 per-frame list/descriptor leak.
+
+## Small-object cull sweep: draws vs fps (steady world)
+
+The existing `VICTORY_SMALL_CULL` was swept at the measurement profile
+(`own-upscaler`, LOD 0.35, vehicle bias 0.5, 1280x720 at 0.75 render scale,
+captures off, no cache dropping) with the host RAM guard at 512 MiB and the
+VRAM guard at 11,180 MiB. Runs without `VICTORY_EXIT_AFTER_WORLD_FRAMES` were
+allowed to settle; the depth-prepass `f0c7efd2` first bind and the per-second
+frame lines separate the loading stream from the steady world.
+
+**The 3-frame exit samples at cull 8/16 are not steady state.** They stopped
+1.0-2.5 s after the depth prepass first bound, when the world was still
+streaming: cull 8.0 gave 1,849 draws / 646.2 ms and cull 16.0 gave 1,603 /
+631.8 ms, but the same cull settings later settle at 3,446 and 1,086 draws.
+The full run needed ~80 s after the depth prepass bind to reach 3,860 draws.
+Those early numbers must not be read as 50%/25%.
+
+Steady points (last frames before the 512 MiB host guard stopped the run):
+
+| cull | draws | ms/frame | fps | GPU ms | prep ms | copy-back ms | ms/draw |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2.5 (full) | 3,860 | 1,007.1 (last); 3-frame 1,107.6 | 0.99; 3-frame 0.90 | 272.0 | 406.1 | 203.0 | 0.261 |
+| 8.0 | 3,464 (3,446-3,496) | 1,094.3 median (706.3 best) | 0.91 (1.42 best) | 308.2 | 433.5 | 209.8 | 0.316 |
+| 12.0 | 1,317 (1,170-1,370) | 1,018.4 median | 0.98 | 251.1 | 395.9 | 233.0 | 0.773 |
+| 16.0 | 1,086 (918-1,166) | 672.4 median (624.2 best) | 1.49 (1.60 best) | 167.1 | 332.2 | 123.5 | 0.619 |
+
+The 4,292/929.4 reference is a different streaming sample of the same
+opening; the full re-measure here is 3,860/1,007.1 (0.99 fps). The direction
+is unchanged.
+
+**No stable 50% point.** The cull is a cliff, not a dial: 8.0 still draws
+3,446-3,496 (89% of full) at essentially full cost; 12.0 and 16.0 fall to
+1,170-1,370 and 918-1,166 (30-28%) but with GPU/prep/copy-back variance of
+about +/-50%. Intermediate 9.0/10.0 oscillate between 468 and 4,385 draws
+and 436-3,677 ms/frame in the same run; 12.0/16.0 are the only settled
+low-draw states measured. Lowering `VICTORY_LOD_SCALE` to 0.1 did not help:
+it settled at 4,390 draws / 922.0 ms, so LOD scale is not a cull lever in
+this title.
+
+Why the fps gain is small: at 1,086 draws the frame is still 672 ms, of which
+GPU 167 ms, preparation 332 ms (copies 171 ms / 92 MB, textures 37 ms) and
+copy-back 124 ms; at the best cull-16 frame (1,108 draws, 624.2 ms) the GPU
+alone is 113 ms. The fixed cost is 6x the 100 ms 10 fps budget before any
+draw work. Per-draw cost rises from 0.261 ms at full to 0.619 ms at 1,086
+draws, so the 0.216 ms/draw linear model does not extrapolate downward.
+
+Verdict: **revert the cull-as-fidelity path; keep no code change.** The
+small-object cull cannot produce the requested 50%/25% steady draw counts,
+and even its 28% point is 1.5 fps. **10 fps is not reachable on this layer by
+culling small objects**; the next work must attack the fixed GPU compute,
+copy-back and preparation, not draw count.
