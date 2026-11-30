@@ -93,7 +93,6 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
-mod lds;
 #[cfg(all(test, windows))]
 mod mesh_compute_tests;
 mod mesh_vs;

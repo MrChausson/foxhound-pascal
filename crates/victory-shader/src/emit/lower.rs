@@ -1189,27 +1189,6 @@ pub(super) fn lds_order(p: &crate::ir::Program, st: &Structured) -> LdsOrder {
     out
 }
 
-/// Whether the opt-in Ped/strand prototype uses the static LDS hazard analysis
-/// ([`super::lds`]) before falling back to the simple region rule. Off unless
-/// `VICTORY_WAVE64_PED=1`; the stable path is unchanged.
-fn ped_lds() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE64_PED").is_some_and(|v| v == "1"))
-}
-
-/// The static LDS analysis's meeting points, or its exact refusal reason.
-fn ped_lds_meetings(
-    p: &Program,
-    st: &Structured,
-    io: &Io,
-    res: &Resources,
-    cs: crate::native::ComputeIo,
-    all: &[bool],
-    unordered: &HashSet<(usize, usize)>,
-) -> Result<Vec<(bool, bool)>, super::lds::Refusal> {
-    super::lds::analyze(p, st, io, res, cs, all, unordered)
-}
-
 /// there: before the exit of an all-lane block into a region with LDS accesses, and at the
 /// start of an all-lane block entered from one. Accesses in all-lane blocks get their own
 /// barrier as before. What that cannot order is a write and a read inside one region (blocks
@@ -1908,12 +1887,7 @@ impl<'a> Lower<'a> {
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        let meet = if ped_lds() {
-                            ped_lds_meetings(p, x.st, x.io, x.res, cs, &all, &lds_order.unordered).ok()
-                        } else {
-                            lds_meetings(p, x.st, &all, &lds_order.unordered)
-                        };
-                        if !lds_ok && let Some(meet) = meet {
+                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, &lds_order.unordered) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
                         }
@@ -1975,17 +1949,10 @@ impl<'a> Lower<'a> {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
-                            Some(all) => {
-                                if ped_lds() {
-                                    if let Err(refusal) =
-                                        ped_lds_meetings(p, x.st, x.io, x.res, cs, &all, &lds_order.unordered)
-                                    {
-                                        why.push(refusal.reason());
-                                    }
-                                } else if lds_meetings(p, x.st, &all, &lds_order.unordered).is_none() {
-                                    why.push("an LDS read and write in one lane-branch region");
-                                }
+                            Some(all) if lds_meetings(p, x.st, &all, &lds_order.unordered).is_none() => {
+                                why.push("an LDS read and write in one lane-branch region")
                             }
+                            Some(_) => {}
                         }
                     }
                     why.sort_unstable();
