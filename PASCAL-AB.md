@@ -402,3 +402,40 @@ Verdict: **leave `VICTORY_INPLACE` off** (revert/do not enable); it removes
 copy-back only for the 336 MB + 67 MB it can open, not for the 369 scattered
 buffers that force the remaining 208.8 ms. `VICTORY_ALIAS_COPY` does not
 address buffer readbacks.
+
+## GPU program breakdown (timing run)
+
+Diagnostics build, `VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1
+VICTORY_SHADER_NAMES=1`, one world sample: **4,890 draws, 0.35 fps /
+2,865.16 ms** (the timing run sends every list on its own; the ranking is the
+card's own). The card's noted commands summed **289.2 ms/frame**; top 15:
+
+| # | Program | ms/frame | commands |
+|---:|---|---:|---:|
+| 1 | mesh `f0c7efd2aceb2aaa` + pixel `7d85c9cab3c80721` | 41.80 | 490 |
+| 2 | compute `90a0692af4320129` (unnamed) | 19.03 | 3 |
+| 3 | compute `72f552f4553fb5f9` (unnamed) | 13.83 | 1 |
+| 4 | `CS_PedStandardSkinning_5` | 12.52 | 18 |
+| 5 | `CS_DepthCopy` | 12.51 | 3 |
+| 6 | compute `3cf39f4495b908d0` (unnamed) | 10.49 | 42 |
+| 7 | compute `dd24ff46af3ae6ee` (unnamed) | 10.05 | 3 |
+| 8 | mesh `7eefb872d56bb1d8` + pixel `8c5512c9589ff899` | 9.24 | 32 |
+| 9 | `CS_PedStandardSkinning_8` | 7.56 | 74 |
+| 10 | alias copy | 6.62 | 77 |
+| 11 | `CS_SolvePerVertConstraint` | 5.89 | 22 |
+| 12 | `CS_InterpolateStrands` | 5.85 | 17 |
+| 13 | `CS_PedStandardSkinning_0` | 5.78 | 19 |
+| 14 | `CS_WavePerSplineConstraint_32` | 5.09 | 19 |
+| 15 | `CS_PedStandardSkinning_11` | 4.98 | 11 |
+
+Top 15 = **171.24 ms** of the 289.2 ms noted; the other **118.0 ms** is 922
+kinds (small mesh/compute/indirect commands), not one missing program. The
+docs' 347 ms frame leaves ~176 ms outside the noted commands (the layer's own
+lists, copies, preludes and waits). The "other ~185 ms" is therefore mostly
+many small commands, not a single hot shader; the largest named item is the
+unnamed world mesh pair at 41.8 ms, then the two unnamed compute programs at
+19.0/13.8 ms. Ped skinning is 12.52 + 7.56 + 5.78 + 4.98 = 30.8 ms in this
+run (plus the other Ped variants below the cut).
+
+Verdict: **measurement only, keep no code changes**; diagnostic binary
+restored to the stable `pre-gputiming` build.
