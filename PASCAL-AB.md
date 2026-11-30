@@ -350,3 +350,27 @@ shader (`indirect.rs` `SOURCE`) enforces the budget and the same limits
 (2^24 vertices/instances, 2^26 vertex instances, 65,535 groups, mesh 2^22).
 There is no raw bypass for El1xr's 8-9 s freeze to take, so the flag would be
 a no-op. Verdict: **keep native** — no code change, no A/B needed.
+
+## Memory trims (HEAP_POOL_TRIM, TRIM_IDLE_RINGS)
+
+`VICTORY_HEAP_POOL_TRIM=1` and `VICTORY_TRIM_IDLE_RINGS=1` (default off,
+commit `8f2b0d4f`-style; current commit below): the pools keep only two empty
+blocks when either is set, so the once-a-second sweep gives the rest back,
+and spare list scratch chunks are released every 5 s. `DROP_DXIL_AHEAD` was
+**not** ported: `HostShader.dxil` is a plain `Vec<u8>` inside
+`OnceLock<Translated>` and this tree has no disk-cache reload path for it;
+clearing it would break pipeline creation/replay. That is a separate
+translation-cache refactor, not a trim.
+
+| Run | Draws | fps | ms | GPU ms | Refresh ms | RSS peak | MemAvailable min | Guard |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Phase 0b reference | 4,292 | 1.08 | 929.4 | 387.0 | 184.7 | not sampled | 127 MiB | fired |
+| trims on | 4,529 | 1.60 | 625.19 | 304.7 | 200.7 | 13.1 GiB | 766 MiB | **did not fire** |
+
+The trims run completed two accepted world frames at 4,529 draws and exited
+on the test's two-frame hook, not the RAM guard; the 286 s run is the short
+form of the 10-minute goal (the rules forbid a 10-minute run here). Peak RSS
+was 13.1 GiB, **not lower** than the 12.5 GiB target: the trims buy free
+headroom (766 vs 127 MiB) and no frame-time cost, not a smaller resident
+title. Verdict: **keep** both flags as opt-in (default off) for the headroom,
+but they do not solve the 12.5 GiB peak; the 10-minute run remains unproven.
