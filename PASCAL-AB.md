@@ -122,3 +122,32 @@ At **3,460 draws** (651.8 ms frame, 1.5 fps): prepare 183.4 ms, GPU
   the GPU is the largest single part, but prepare + copy-back are 342 ms.
   Further shader-only work cannot move the 6,000-draw frame much; the
   measurement must fix host memory/streaming first.
+
+## Step 3 — Ped wave64 prototype (`VICTORY_WAVE64_PED`)
+
+- Commit: `92947bf9` (opt-in only; default off). Added the static LDS
+  hazard analysis from trustno1 `8f0a0c24` (`emit/lds.rs`, Refinements A/B)
+  and called it from `lower.rs` `ped_lds_meetings` before the simple
+  `lds_meetings`. The existing two-host-wave split already has the
+  two-half groupshared exchange (`exchange_halves`) and `v_readlane`
+  (`read_lane`); the prototype only needed the LDS region proof.
+- Result on `24f989b98dcb03f0` (`CS_PedStandardSkinning_5`): still 64-lane.
+  With `VICTORY_WAVE64_PED=1`, the exact reason moves from
+  `an LDS read and write in one lane-branch region` to
+  `WAVE64-WHY group=64 lds=true [LDS in a group over 32, a shared LDS write
+  in a lane-branch loop, lane-constant mask, mask as data, v_readlane]`.
+  The analysis returns `Refusal::CyclicSharedWrite` at `lds.rs:374`
+  (`region_has_cycle` and the write is not lane-private); a group barrier
+  cannot stand inside that loop because not all lanes run it, and
+  `Lower::meet` starts with one (`lower.rs:4888`). The exact fold backend
+  (`8f0a0c24`) is the only known route; its cherry-pick conflicts on
+  `lower.rs`, `ir.rs`, `intersect.rs`, `shader_cache.rs` and a deleted
+  `emit/lds.rs`, so it was not shipped.
+- A/B: `VICTORY_WAVE64_PED=1` reached 3 world frames at **1.46 fps /
+  683.36 ms**, GPU **323.4 ms**, 3,205 draws (RSS peak 12.3 GiB). The
+  control `=0` did not reach the world (4,058 draws, GPU 372.0 ms, host
+  guard at 243 MiB), so there is no clean sample gain; the translation
+  log is decisive: the Ped program did not change path.
+- Verdict: **revert** — no approximate lowering shipped, and the exact
+  prototype is still blocked by the shared LDS write in the cyclic
+  lane-branch region. Removed; the step 2 binary is restored.
