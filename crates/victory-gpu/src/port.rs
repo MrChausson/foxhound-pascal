@@ -133,7 +133,31 @@ static WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    on()
+        && len > 0
+        && at.checked_add(len).is_some_and(|end| {
+            (end <= LOW || high_on()) && (end <= LOW || len <= high_most())
+        })
+}
+
+/// `VICTORY_PORT_HIGH`: `1` also tries buffers and windows above the
+/// title's 32-bit graphics heap (the 64-bit allocations), where the memory
+/// is a section view too. Off: only the 32-bit heap, as before.
+fn high_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_HIGH").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_PORT_HIGH_MB`: the most bytes one high region may take (default
+/// 256 MiB): its pages are locked into the PC's memory while the heap stands.
+fn high_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_PORT_HIGH_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(256 << 20, |mb| mb << 20)
+    })
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the

@@ -54,6 +54,7 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod port;
+pub mod ring;
 #[cfg(windows)]
 mod land;
 #[cfg(windows)]

@@ -120,6 +120,12 @@ if [ "${VICTORY_PROFILE:-}" = "own-upscaler" ]; then
     # used where the title has them instead of copied to the PC's memory
     # and pinned. Host pages are locked while such a window stands.
     export VICTORY_PORT_VIEWS="${VICTORY_PORT_VIEWS:-1}"
+    # On Pascal the port is a clear win, unlike the RTX 4070 SUPER measured
+    # on 2026-11-28: the 174 MB title buffer at the ring base used to cost
+    # 365 MB of compares and ~8.6 GB of write-watch a frame; in place it is
+    # read and written where the title has it. Run portconst: 2.1 fps /
+    # 484 ms against visualfix 1.2 fps / 858 ms on the same profile.
+    export VICTORY_PORT_CONSTANTS="${VICTORY_PORT_CONSTANTS:-1}"
 fi
 export VICTORY_LOG=info
 # Seven compute programs still overflow a 1 GiB pipeline-worker stack inside

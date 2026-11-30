@@ -329,6 +329,10 @@ pub fn run(
         // Layer 1 (`VICTORY_LAYER_DESCRIPTORS=1|check`): the title's descriptor
         // flush tells the layer's heap sync which records it wrote.
         crate::descriptor_hook::install(image.base(), size);
+        // Layer 2 (`VICTORY_RING_UPLOAD=1|check`): the title's constant ring
+        // is mirrored in upload memory the card reads, once before each
+        // submission.
+        victory_gpu::ring::install(image.base(), size);
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given

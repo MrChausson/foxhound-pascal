@@ -104,6 +104,11 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// A copy kept in upload memory ([`crate::ring`]): the GPU address is the
+    /// upload buffer's, and the bytes are put there whole before a
+    /// submission ([`crate::ring::before_submit`]). Nothing is watched,
+    /// refreshed per range or copied back.
+    mirror: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -3552,9 +3557,25 @@ impl Shadow {
         shadow
     }
 
+    /// A copy of the title's constant ring in upload memory ([`crate::ring`]):
+    /// `start`/`len` name the title's range, `gpu` is the upload buffer's own
+    /// address and `data` its mapping. The whole range is put there before a
+    /// submission; no range is refreshed, watched or copied back.
+    pub(crate) fn mirror(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.mirror = true;
+        shadow
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // A mirror is put into upload memory whole before the submission
+        // (`crate::ring::before_submit`), after all of it was recorded.
+        if self.mirror {
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -3599,6 +3620,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            mirror: false,
             place: None,
         }
     }
@@ -3621,11 +3643,13 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
-        // compare, nothing to copy back, and no wait on its account.
+        // compare, nothing to copy back, and no wait on its account. The
+        // ring's upload buffer is only read by the card (the title's ring
+        // buffer has no unordered-access flag).
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
+        if self.place.is_some() || self.mirror {
             return;
         }
         // Write-combined title memory, which the title's CPU does not read
@@ -4409,8 +4433,9 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        // In place: the card reads title memory itself. A mirror was put in
+        // upload memory whole before the submission.
+        if self.place.is_some() || self.mirror {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -5731,11 +5756,20 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if let Some(shadow) = crate::ring::shadow_for(address, len) {
+        return Some(shadow);
+    }
     let end = address.checked_add(len.max(1))?;
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    // The title's constant ring ([`crate::ring`]) is mirrored in upload
+    // memory; an address inside it goes there, whatever copy of the wider
+    // buffer would otherwise hold it.
+    if let Some(shadow) = crate::ring::shadow_for(address, len) {
+        return Some(shadow);
+    }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);

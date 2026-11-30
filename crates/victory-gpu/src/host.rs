@@ -6112,6 +6112,9 @@ impl Host {
         }
         let was_working = working(true);
         submitting(1, runs.len());
+        // The title's constant ring: its bytes go to the upload mirror
+        // before the lists this submission runs read them.
+        crate::ring::before_submit();
         // The round of the heaps' records asked for when the title submitted
         // these lists, if that is known (`crate::heap_marks`, 0: not).
         let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
@@ -10160,6 +10163,7 @@ impl Meter {
         );
         crate::indirect::merge::line(frames);
         crate::shadow::exact_line(frames);
+        crate::ring::line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
