@@ -659,3 +659,50 @@ decoded and a native cull/expand exists; no code was shipped.
 
 Verdict: **revert/no code**; the native-depth prototype is blocked on the
 missing title meshlet format, not on a tuning or command-overhead limit.
+
+## Memory growth: 10-minute run
+
+Same run as the previous section (Series S, trims on, no cache dropping).
+RSS is the summed RSS of `victory.exe run`/`game_scarlett_master`; draws are
+the frame line's `draws/frame` (not cumulative); memory columns are from the
+`the card's memory this process holds` line.
+
+| time | draws/frame | RSS GiB | card MB | PC shared MB | host textures MB |
+|---|---:|---:|---:|---:|---:|
+| 21:22:40 | 0 | 2.71 | 855 | 209 | 365 |
+| 21:23:17 | 10 | 2.93 | 1,166 | 205 | 602 |
+| 21:24:29 | 1 | 4.78 | 2,382 | 1,019 | 1,393 |
+| 21:24:53 | 1 | 6.48 | 8,470 | 969 | 7,366 |
+| 21:25:30 | 1,114 | 13.02 | 10,848 | 11,617 | 7,562 |
+| 21:26:02 | ~1,500 | **14.37** | 10,848 | ~18,000 | ~7,500 |
+| 21:26:38 | 1,452 | 11.17 | 10,848 | 21,294 | 7,513 |
+
+The growth is **time/streaming-driven, not draw-driven**: RSS rises from 2.7
+to 14.4 GiB while draws/frame stay in the tens to ~1,500, then the last
+samples fall as the guard kills the run. Peak RSS 14.37 GiB (15.07 GB
+decimal); `MemAvailable` fell to 103 MiB.
+
+Top three by bytes held:
+
+1. **PC shared card memory: 21,294 MB** — the host memory WDDM shares with
+   the card; grows 127 -> 21,294 MB. This is the dominant consumer and is
+   not a layer pool.
+2. **Host texture copies: 7,513 MB held** (peak 8,127 MB) — the layer's
+   `host textures alive`; grew 194 -> 8,127 MB as the texture queue uploaded
+   64,598 textures / 25,068 MB since start. This is the one layer-owned
+   allocation that tracks the run.
+3. **Page cache / staging and list pools**: no separate page-cache counter
+   exists in the log; the remaining `MemAvailable` collapse is consistent
+   with page cache but is not attributed. The layer's bounded pools are
+   card copies 150 MB, texture blocks 3 x 64 MB, staging 3 blocks and list
+   scratch under 128 MB — these do not grow with time.
+
+No per-frame host allocation leak of comparable size is visible: new host
+lists are ~100/frame and closed after the lists; descriptor mirroring is
+~200-400 changed pages/frame with fixed host heaps; card copies stay 150 MB.
+The growth is the title/card shared memory and the host texture copies, not
+the descriptor/list/staging pools.
+
+Verdict: **measurement only, keep no code change**; the guard death is
+attributable to shared card memory + host textures + page cache, not a
+per-frame list/descriptor leak.
