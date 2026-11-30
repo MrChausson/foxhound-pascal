@@ -2013,7 +2013,11 @@ impl<'a> Lower<'a> {
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
-            s.threads = Some([ms.threads, 1, 1]);
+            // The group in whole console waves: a wave64 mesh program sets
+            // all 64 lanes on and gives the upper half of a 32-thread group
+            // vertices and primitives to export (trustno1 6bbb6bca).
+            let wave = if x.native.wave64 { 64 } else { 32 };
+            s.threads = Some([ms.threads.next_multiple_of(wave), 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.title_lds_dwords = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
