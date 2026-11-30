@@ -374,3 +374,31 @@ was 13.1 GiB, **not lower** than the 12.5 GiB target: the trims buy free
 headroom (766 vs 127 MiB) and no frame-time cost, not a smaller resident
 title. Verdict: **keep** both flags as opt-in (default off) for the headroom,
 but they do not solve the 12.5 GiB peak; the 10-minute run remains unproven.
+
+## Copy-back and in-place memory
+
+Existing `VICTORY_INPLACE` (level 2: windows outside buffers and title buffers)
+places a host heap over title memory, so shaders read/write it directly; it
+does **not** remove the remaining copy-back. `VICTORY_ALIAS_COPY` is a
+texture-alias optimization, not this path.
+
+| Sample | Draws | Total ms | Copy-back ms | Copy-back MB | In place |
+|---|---:|---:|---:|---:|---|
+| Phase 0b reference | 4,292 | 929.4 | 208.8 | 37.7 | off |
+| `VICTORY_INPLACE=2` | 3,670 | 932.7 | 219.5 | 35.5 | 71 windows 336 MB + 3,600 buffers 67 MB |
+
+The in-place run turned down **1,084** windows/buffers: 703 not committed
+whole, 369 not one region (scattered pages), 12 not read-write. Those keep a
+host copy. The 219.5 ms / 35.5 MB copy-back is the `Host::settle` /
+`hand_back` path for them: the title's CPU read of a shader-written range in
+a buffer whose pages are not one committed private region finds only the
+host copy up to date, so it must be copied back before the read. Opening a
+scattered buffer would need the title to allocate it whole, or a card-side
+read; neither is available without changing what the title reads. No matched
+4,292 sample was reached (guard at 106 MiB, 3,670 draws), and copy-back did
+not fall.
+
+Verdict: **leave `VICTORY_INPLACE` off** (revert/do not enable); it removes
+copy-back only for the 336 MB + 67 MB it can open, not for the 369 scattered
+buffers that force the remaining 208.8 ms. `VICTORY_ALIAS_COPY` does not
+address buffer readbacks.
