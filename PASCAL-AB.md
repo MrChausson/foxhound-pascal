@@ -439,3 +439,22 @@ run (plus the other Ped variants below the cut).
 
 Verdict: **measurement only, keep no code changes**; diagnostic binary
 restored to the stable `pre-gputiming` build.
+
+## Native path — world opaque mesh material
+
+The full per-command timing picks the world mesh pair `f0c7efd2aceb2aaa` +
+`7d85c9cab3c80721` as the most expensive material: **41.80 ms/frame in 490
+commands = 0.0853 ms/draw** at the 4,890-draw timing sample. `docs/native-path.md`
+documents the native Pascal pipeline: the layer already provides the mesh
+layout (`threads 128`, `max_vertices 128`, `max_primitives 128`,
+`vertex_dwords 8`), root constants/table CBVs, the bindless view heap and
+texture residency; the console shader expands 128 vertices/primitives per
+group, carries position/clip distance/colour/four texcoords and writes two
+targets. The native equivalent replaces the mesh/wave64 path with a 32-lane
+compute cull/expand pass writing a compact vertex/index buffer and an
+ordinary indexed draw + 32-lane pixel shader, with explicit material
+textures instead of bindless heap indices. Target: ≤0.085 ms/draw against
+the current 41.80 ms / 490 draws.
+
+Verdict: **documentation only, no code change**; keep the document, no
+runtime A/B was run.
