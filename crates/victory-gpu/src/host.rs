@@ -9446,7 +9446,7 @@ impl Split {
 /// line, in every build: what its submissions spent where (the parts add up
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
-fn submit_split_line(frames: f64, frame_ms: f64, gpu_ms: f64) {
+fn submit_split_line(frames: f64, frame_ms: f64, gpu_ms: f64, back_ms: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
@@ -9505,7 +9505,7 @@ fn submit_split_line(frames: f64, frame_ms: f64, gpu_ms: f64) {
             / frames;
         let list = (ms[2] - ms[6]).max(0.0);
         let refresh = (ms[6] - asset).max(0.0) + ms[8];
-        let back = COPY_BACK[0].load(Ordering::Relaxed) as f64 / 1000.0 / frames;
+        let back = back_ms;
         let other = frame_ms - gpu_ms - list - refresh - back - asset;
         tracing::info!(
             "attribution (VICTORY_ATTRIB=1): frame {frame_ms:.1} ms = GPU {gpu_ms:.1} + list {list:.1} + refresh {refresh:.1} + \
@@ -11182,7 +11182,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
-        submit_split_line(frames, ms, gpu);
+        submit_split_line(frames, ms, gpu, back_ms);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
