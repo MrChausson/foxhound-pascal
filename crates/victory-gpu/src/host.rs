@@ -10052,9 +10052,11 @@ impl Meter {
     fn maybe_exit_after_world(&mut self) {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static WANT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         static LAST: AtomicU64 = AtomicU64::new(0);
         static FRAMES: AtomicU64 = AtomicU64::new(0);
+        /// The nanoseconds between the frames accepted since the last
+        /// restart: stalls between them are not timed.
+        static ACCEPTED_NS: AtomicU64 = AtomicU64::new(0);
         let want = *WANT.get_or_init(|| {
             ["VICTORY_EXIT_AFTER_WORLD_FRAMES", "VICTORY_EXIT_AFTER_FRAMES"]
                 .iter()
@@ -10077,21 +10079,34 @@ impl Meter {
         });
         let drawn = crate::draw::drawn();
         let this = drawn.saturating_sub(LAST.swap(drawn, Relaxed));
-        if LAST_PRESENT_BLACK.load(Relaxed) || this < min || self.last.elapsed() > std::time::Duration::from_millis(800) {
+        // The interval since the present before this one. A frame the probe
+        // found black, too small, or longer than 800 ms is a load/streaming
+        // stall: the run starts again, so no stall is timed between the
+        // accepted frames (the old code timed the wall clock, and a 68 s
+        // stall after the first accepted frame became part of the report).
+        let gap = self.last.elapsed();
+        if LAST_PRESENT_BLACK.load(Relaxed) || this < min || gap > std::time::Duration::from_millis(800) {
+            FRAMES.store(0, Relaxed);
+            ACCEPTED_NS.store(0, Relaxed);
             return;
         }
         let n = FRAMES.fetch_add(1, Relaxed) + 1;
-        let start = *START.get_or_init(std::time::Instant::now);
+        if n == 1 {
+            ACCEPTED_NS.store(0, Relaxed);
+        } else {
+            ACCEPTED_NS.fetch_add(gap.as_nanos() as u64, Relaxed);
+        }
         if n >= want {
-            // `elapsed` is from the first world frame to now: `n - 1`
-            // intervals. One frame is timed by the present before it.
-            let elapsed = start.elapsed().as_secs_f64().max(1e-9);
+            // `n - 1` intervals between the accepted frames; the first
+            // frame has no interval of its own.
+            let ns = ACCEPTED_NS.load(Relaxed).max(1);
+            let elapsed = ns as f64 / 1e9;
             let intervals = n.saturating_sub(1) as f64;
             let (fps, ms) = if intervals > 0.0 {
                 let fps = intervals / elapsed;
                 (fps, 1000.0 / fps.max(1e-9))
             } else {
-                let ms = self.last.elapsed().as_secs_f64() * 1000.0;
+                let ms = gap.as_secs_f64() * 1000.0;
                 (1000.0 / ms.max(1e-9), ms)
             };
             tracing::info!(

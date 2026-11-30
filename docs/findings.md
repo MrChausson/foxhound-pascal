@@ -145,9 +145,10 @@ of 5 s). The count is cheap; the end of host objects is what costs.
 
 - `VICTORY_PORT_CONSTANTS=1`: constant fills 4,693 to 68 a frame and the submitting thread 31.5 to 27.5 ms, but
   the frame 34.3 to 37.2 ms and the card 98 % busy (it reads the title's memory over the bus). **On the Pascal
-  GTX 1080 Ti it is the other way round**: the 174 MB title buffer at the ring base stops being compared (365 MB a
-  frame) and write-watched (8.6 GB a frame), and visualfix's 1.2 fps / 858 ms becomes 2.1 fps / 484 ms
-  (run portconst). The probe profile now enables it (`VICTORY_PORT_CONSTANTS=1`).
+  GTX 1080 Ti the 174 MB buffer at the ring base is placed in place** (365 MB of compares and 8.6 GB of write-watch
+  a frame disappear), but the card reads and writes it over PCIe. Noisy samples suggested 2.1 fps / 484 ms against
+  1.2 fps / 858 ms; the **stable A/B** (the hook now times only accepted frames) is 1.51 fps / 660 ms without it
+  and 1.57 fps / 639 ms with it, within noise. Off by default; opt in where the CPU copies are the limit.
 - `VICTORY_RING_UPLOAD=1` (the constant ring in upload memory, `docs/ring-upload.md`): the mirror's own copies
   are 0.1-14 MB / ~1 ms a frame, but the GPU reads every draw's constants over PCIe; port + ring was 1.8-1.9 fps
   against 2.1 fps for port alone. Off by default.
