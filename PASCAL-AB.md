@@ -74,3 +74,51 @@ VICTORY_PIPELINE_WORKERS=2
 - Verdict: **revert** — the change cannot affect this title's mesh groups
   (all already 128 threads) nor the Ped compute shader, and the two runs
   produced no world sample or gain. Reverted; the step 2 binary is restored.
+
+## Step 1 — memory commits and the 6,000-draw frame
+
+- Commits: `97f379e` and `b90bb90` were already in the merged tree
+  (`bdcc1e1`). `2eade68` did **not** apply cleanly (README, `apps/victory/
+  src/play.rs` absent here, `memory.rs`, `pool.rs`, `resource.rs`); its core
+  block gate was ported in `b63a47ac` (`VICTORY_POOL_GATE`, on): a new 64 MB
+  texture block is made only while real use + kept copies/targets + block
+  stays under the queue line. The ray-arena and fuller-log parts were not
+  taken.
+- Sample: the 6,000-draw run reached a **6,794-draw frame** at **0.2 fps /
+  6,069.2 ms**, GPU **392.4 ms**, prepare **681.0 ms** (copies 416.1 ms /
+  189.1 MB, textures 160.3 ms / 70.5 MB), copy-back 299.0 ms / 36.4 MB.
+  Host RSS peak **12.5 GiB** (13,112,960 KiB); `MemAvailable` minimum
+  **216 MiB**. The 3-frame exit was not reached: the 256 MiB host guard fired.
+- A second attempt (128 MiB guard, cache drops) reached 3,460 draws at
+  1.5 fps / 651.8 ms, GPU 302.3 ms, prepare 183.4 ms, back 159.1 ms, RSS
+  peak 12.8 GiB; the guard fired at 64 MiB.
+- Where the memory went: texture blocks were only **9 x 64 MB = 576 MB**
+  (291 MB held, 284 MB free), **31,232 textures waiting**, host textures
+  1,455 MB, card copies 254 MB. The title process was 12.5-12.8 GiB; the
+  rest was host page cache. Dropping clean page cache (`drop_caches`, 7 and
+  19 times) freed enough to reach 6,794 draws, but not three frames. The
+  texture pool is not the host wall; the title RSS plus page cache is.
+- Verdict: **keep** the block gate (correct, no regression, caps card
+  growth), but it does not fix the host-RAM guard. The 31 GB wall remains.
+
+## Step 2 — frame split at the highest draw count
+
+At **6,794 draws** (6,069.2 ms frame, 0.2 fps):
+
+| Part | ms | share |
+|---|---:|---:|
+| prepare/submitting thread | 681.0 | 11.2% |
+| — copies | 416.1 | 6.9% |
+| — textures | 160.3 | 2.6% |
+| GPU busy | 392.4 | 6.5% |
+| copy-back / landing | 299.0 | 4.9% |
+| rest (waits, streaming, lists) | 4,696.8 | 77.4% |
+
+At **3,460 draws** (651.8 ms frame, 1.5 fps): prepare 183.4 ms, GPU
+302.3 ms, copy-back 159.1 ms, rest ~7.0 ms.
+
+- Verdict: at the 6,794-draw frame the wall is **CPU/streaming/waits**
+  (4.70 s of 6.07 s), not the GPU (392 ms). At the lighter 3,460-draw frame
+  the GPU is the largest single part, but prepare + copy-back are 342 ms.
+  Further shader-only work cannot move the 6,000-draw frame much; the
+  measurement must fix host memory/streaming first.
