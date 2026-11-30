@@ -354,7 +354,7 @@ a no-op. Verdict: **keep native** — no code change, no A/B needed.
 ## Memory trims (HEAP_POOL_TRIM, TRIM_IDLE_RINGS)
 
 `VICTORY_HEAP_POOL_TRIM=1` and `VICTORY_TRIM_IDLE_RINGS=1` (default off,
-commit `8f2b0d4f`-style; current commit below): the pools keep only two empty
+commit `a4b8dc2a`): the pools keep only two empty
 blocks when either is set, so the once-a-second sweep gives the rest back,
 and spare list scratch chunks are released every 5 s. `DROP_DXIL_AHEAD` was
 **not** ported: `HostShader.dxil` is a plain `Vec<u8>` inside
