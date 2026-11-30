@@ -553,18 +553,6 @@ impl Drop for SyncedHeaps {
     }
 }
 
-/// Whether the host copies of the title's view/sampler heaps are made and
-/// filled during the loading screen instead of on the first draw that uses
-/// them (`VICTORY_HEAP_WARM=1`; off by default). Port of the HEAP_WARM idea
-/// (kylepelham/El1xr): the host heap is made by [`Heap::host`] and every
-/// title slot is mirrored once; before this, the first world draw paid for
-/// the host heap's creation and its pending records.
-#[cfg(windows)]
-fn heap_warm() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WARM").is_some_and(|v| v == "1"))
-}
-
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
@@ -581,25 +569,6 @@ pub(crate) fn sync_heaps() {
         return;
     }
     let started = std::time::Instant::now();
-    if heap_warm() {
-        static WARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !WARMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-            let mut slots = 0u64;
-            for &(start, _end, at) in heaps.iter() {
-                // SAFETY: registered heaps stay alive until `Heap::drop`,
-                // which takes the `SHADER_HEAPS` write lock.
-                let heap = unsafe { &*(at as *const Heap) };
-                let Some(step) = increment(heap.desc.kind).map(u64::from) else { continue };
-                let Some(host) = heap.host() else { continue };
-                for i in 0..host.count() {
-                    host.mirror(i, start + u64::from(i) * step, false);
-                    slots += 1;
-                }
-            }
-            tracing::info!(slots, ms = started.elapsed().as_millis() as u64, "HEAP_WARM: host heaps made and filled before first use");
-        }
-    }
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
     let mut spent = [0u64; 3];
