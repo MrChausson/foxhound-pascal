@@ -189,3 +189,9 @@ The group-wave variant for one-console-wave programs (Five Star Recomp's
 `VW_GROUP_WAVE`) is the missing form for the group-64 ped-skinning wrapper;
 the group-size pin (`VICTORY_WAVE_PIN32=1`) only covers groups of at most 32
 threads and is neutral in the stable sample. See `gpu-timing.md`.
+
+The one-barrier double-buffered exchange (`VICTORY_EXCHANGE_TWO_BUFFERS=1`)
+was measured against the two-barrier form: per ped-skinning dispatch 0.52-0.60
+ms against 0.55 ms, within noise; the lower total came from fewer commands in
+the scene. It stays opt-in. The 64-lane work itself (~0.55 ms a dispatch) is
+the cost, not the second barrier.

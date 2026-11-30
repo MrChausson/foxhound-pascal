@@ -155,3 +155,29 @@ it for `CS_PedStandardSkinning*` and the strand programs, compare a capture
 and the stable frame. The `0x75c` "value that depends on the wave on some
 paths only" and the `0x7e0`/`0x2010` refusals are the operations that form
 has to carry.
+
+## The one-barrier exchange (VW_GROUP_WAVE's double buffer), measured
+
+Our group-64 exchange (`Lower::exchange_halves`) wrote one LDS pair, passed a
+barrier, read it, and passed a second barrier before the next exchange could
+reuse it. Five Star's group-wave form double-buffers the groupshared slots so
+one barrier serves each operation. `VICTORY_EXCHANGE_TWO_BUFFERS=1` is that
+form (four dwords per console wave, alternating pairs, one barrier); it is
+off by default, so the stable path is unchanged.
+
+GPU timing, same profile, two accepted frames each:
+
+| Exchange | `CS_PedStandardSkinning_5` | commands | per command | total card |
+|---|---:|---:|---:|---:|
+| one pair, two barriers (default) | 29.03 / 28.52 ms | 52 | 0.55 ms | 295.5 ms |
+| two pairs, one barrier (`=1`) | 21.05 / 22.49 ms | 37–41 | 0.52–0.60 ms | 315.4 ms |
+
+The lower total follows the lower command count (the scene submitted fewer
+ped-skinning dispatches), not a faster dispatch: per command the two forms
+are within noise. Stable frames were 1.57–1.72 fps off and 1.56–1.68 fps on.
+The double buffer is therefore an experiment, not a default.
+
+The per-dispatch cost (~0.55 ms, 52 dispatches = ~28.5 ms) is the actual work
+of the 64-lane form; removing a barrier does not change it. A full group-wave
+port may improve correctness on the ped/hair programs, but the measurements
+give no reason to expect it to close the ~10x GPU gap.

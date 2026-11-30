@@ -370,6 +370,13 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// With `exchange`: which of the two exchange buffers this thread's next
+    /// wave operation writes (0 or 1). The barrier of the operation after it
+    /// orders the read of the other, so one barrier serves each exchange
+    /// (`VICTORY_EXCHANGE_TWO_BUFFERS=1`; off: the single buffer with two
+    /// barriers).
+    exchange_toggle: u32,
+    exchange_double: bool,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1739,6 +1746,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+        let exchange_double = std::env::var_os("VICTORY_EXCHANGE_TWO_BUFFERS").is_some_and(|v| v == "1");
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1887,7 +1895,13 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                // `VICTORY_EXCHANGE_TWO_BUFFERS=1`: two exchange buffers per
+                                // console wave (four dwords), so a read can still be in flight
+                                // while the next operation writes the other: one group barrier
+                                // per exchange, as Five Star Recomp's group-wave variant does
+                                // (VW_GROUP_WAVE). Off: one pair and two barriers.
+                                let per = if exchange_double { 4 } else { 2 };
+                                s.lds_dwords += per * group.div_ceil(64);
                             }
                         }
                     }
@@ -2115,6 +2129,8 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            exchange_toggle: 0,
+            exchange_double,
             halves,
             wave_base: None,
             pairs,
@@ -4976,6 +4992,18 @@ impl<'a> Lower<'a> {
         }
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
+        let pair = if self.exchange_double {
+            let toggle = self.exchange_toggle & 1;
+            self.exchange_toggle = self.exchange_toggle.wrapping_add(1);
+            if toggle == 0 {
+                pair
+            } else {
+                let two = self.s.m.i32(2);
+                self.s.m.bin(at, Bin::Add, pair, two)
+            }
+        } else {
+            pair
+        };
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -4990,8 +5018,13 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        if self.exchange_double {
+            // The next exchange writes the other buffer; its barrier orders
+            // this read before either buffer is written again (VW_GROUP_WAVE).
+        } else {
+            // The slots are written again only after every thread read them.
+            self.group_sync(at);
+        }
         Ok((lo, hi))
     }
 
@@ -5006,7 +5039,9 @@ impl<'a> Lower<'a> {
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
         let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let shift = if self.exchange_double { 2 } else { 1 };
+        let shift = self.s.m.i32(shift);
+        let twice = self.s.m.bin(e, Bin::Shl, wave, shift);
         let base = self.s.m.i32(slot);
         let v = self.s.m.bin(e, Bin::Add, base, twice);
         self.pair = Some(v);
