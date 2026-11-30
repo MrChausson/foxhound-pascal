@@ -600,3 +600,31 @@ command boundaries; the depth fill remains. Target: **≤0.085 ms/draw** for
 
 Verdict: **measurement only, no code change**; dump instrumentation
 reverted, stable binary restored.
+
+## 10-minute run (Series S, trims on)
+
+`VICTORY_CONSOLE_PROFILE=series-s`, stable own-upscaler output profile
+(960x540, render scale 0.5), `VICTORY_HEAP_POOL_TRIM=1
+VICTORY_TRIM_IDLE_RINGS=1`, captures off, both guards on (VRAM 11,180 MiB,
+host RAM 128 MiB). `timeout 600` on the headless runner, no cache dropping.
+
+- **Guard fired**: `host RAM available 103 MiB < 128 MiB` at 10 minutes. The
+  run stopped there; the world was not reached.
+- **Frames**: 4,447 presents (title frame at the last first-bind). The frame
+  lines cover the last 238 s of loading/menu.
+- **fps over time**: first 60 s **24.15 fps** (41.4 ms, 8 draws); last 60 s
+  **0.36 fps** (2,772 ms, 1,405 draws); whole logged window 1.45 fps
+  (688.5 ms, 379 draws). This is the loading/menu collapse, not a steady
+  world; there is no world fps to compare over 10 minutes.
+- **RSS peak**: **15.07 GB** (15,066,948 KiB); `MemAvailable` fell to the
+  103 MiB that tripped the guard.
+- **Device loss**: none (no `device removed`, no new kernel OOM/Xid; the
+  only OOM in the boot log remains the 05:57:59 one).
+
+The trims did not keep the host above the 128 MiB guard when the cache was
+not dropped: the short 4,529-draw run's 766 MiB came with the cache dropper.
+The 10-minute goal is **not met**; the run never reached the world.
+
+Verdict: **revert the trims as a RAM-wall fix** (they remain opt-in, but do
+not complete a 10-minute run); the 10-minute/long-session path is still
+blocked by host memory.
