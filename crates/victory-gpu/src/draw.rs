@@ -183,6 +183,16 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+/// `VICTORY_BAKE_WORLD_OWN=1` (off): a bake draw whose own textures are
+/// known runs only the pass for those, not the general due queue. Port of
+/// El1xr's BAKE_WORLD_OWN; the own-source pass exists here as
+/// `bring_bake_sources` (`VICTORY_BAKE_SOURCES`), which this skips the
+/// general pass after.
+fn bake_world_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_WORLD_OWN").is_some_and(|v| v == "1"))
+}
+
 /// Whether a draw of the title's bake finds the textures it picks by index
 /// as title memory has them at that moment (`VICTORY_BAKE_EXACT=0`: as the
 /// pass leaves them, as before). The pass looks at a slot whose memory was
@@ -3007,7 +3017,13 @@ impl State {
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+                // The draw's own textures first (`bring_bake_sources`); with
+                // VICTORY_BAKE_WORLD_OWN and sources found, the general due
+                // queue is left alone (El1xr BAKE_WORLD_OWN).
+                let own = bake_world_own().then(|| self.bring_bake_sources(bake_list, p, heap, host, &mut sync)).flatten();
+                let own_has = own.as_ref().is_some_and(|n| n[1] > 0);
                 let run_pass = left > 0
+                    && !own_has
                     && (first
                         || !exact
                         || {
@@ -3036,8 +3052,13 @@ impl State {
                 // Whatever the pass got to: the slots this very draw picks
                 // from are what title memory holds (still uploading with
                 // `BAKING`, on the bake's own list).
-                if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
-                    note_bake_sources(frame, n);
+                match own {
+                    Some(n) => note_bake_sources(frame, n),
+                    None => {
+                        if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
+                            note_bake_sources(frame, n);
+                        }
+                    }
                 }
                 crate::texture::BAKING.set(false);
                 if bake_list.has_recorded_work() {
