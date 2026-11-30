@@ -151,9 +151,12 @@ of 5 s). The count is cheap; the end of host objects is what costs.
 - `VICTORY_RING_UPLOAD=1` (the constant ring in upload memory, `docs/ring-upload.md`): the mirror's own copies
   are 0.1-14 MB / ~1 ms a frame, but the GPU reads every draw's constants over PCIe; port + ring was 1.8-1.9 fps
   against 2.1 fps for port alone. Off by default.
-- `VICTORY_PORT_HIGH=1` (also port buffers above 4 GiB): many 16 KiB-12 MB buffers were placed in place, but the
-  two largest remaining ranges stayed copies and the frame was 1.6 fps / 610 ms; opt-in while the measurement is
-  repeated.
+- `VICTORY_PORT_HIGH=1` (also port buffers above 4 GiB): many 16 KiB-25 MB buffers were placed in place, but the
+  two largest remaining ranges cannot be: `0xd549f0000+0x3200000` is scattered over 800 pages (one page elsewhere
+  breaks the run), `0x9a0890000+0x2d00000` is not a section at all. Opt-in; the frame sample was 1.6 fps / 610 ms.
+- A stable benchmark is missing: the same port profile gave 1.5, 1.8, 1.9 and 2.1 fps last-frame samples, and the
+  three world frames include 18-68 s streaming stalls. The write-watch guards alone varied 539-648 ms per ten
+  frames. The next step is a fixed save and a warm, no-streaming run before judging further changes.
 - `VICTORY_WC_BAR=1` (buffers in card memory the CPU maps): flicker, broken faces.
 - `VICTORY_COPY_BESIDE=1`: textures waiting 3,800 to 13,000, slower frames.
 - `VICTORY_GUARD_HOT` alone: nothing; with `VICTORY_STORE_BESIDE` a little.

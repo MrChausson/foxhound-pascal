@@ -164,11 +164,17 @@ fn high_most() -> u64 {
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    if len >= 16 << 20 && std::env::var_os("VICTORY_PORT_DEBUG").is_some() {
+        tracing::info!(start = format_args!("{start:#x}"), len, window, "port probe: asked for a big range");
+    }
     let constants = wanted(start, len);
     // Windows anywhere with `VICTORY_PORT_VIEWS=1`, each in a region of its
     // own pages.
     let views = !constants && window && views_on() && len > 0 && start.checked_add(len).is_some();
     if !constants && !views {
+        if len >= 16 << 20 && std::env::var_os("VICTORY_PORT_DEBUG").is_some() {
+            tracing::info!(start = format_args!("{start:#x}"), len, window, "port probe: not wanted");
+        }
         return None;
     }
     let host = crate::host::host()?;
@@ -187,6 +193,15 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             Some(placed)
         }
         Err((at, why)) => {
+            if len >= 16 << 20 && std::env::var_os("VICTORY_PORT_DEBUG").is_some() {
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    why,
+                    pages = %crate::inplace::page_report(start as usize, len as usize),
+                    "port probe: big range refused"
+                );
+            }
             let n = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
                 tracing::warn!(
