@@ -553,3 +553,50 @@ dispatches (1.34 ms), not the heavy compute.
 
 Verdict: **measurement only, no code change**; a batched path would buy at
 most ~7-9 ms at 4,890 draws, while the 213.8 ms top-30 is shader work.
+
+## Pipeline dump: mesh `f0c7efd2aceb2aaa` + pixel `7d85c9cab3c80721`
+
+One-shot `VICTORY_PIPELINE_DUMP` (diagnostics, default off; the log-only
+instrumentation was reverted). Shader digests: **mesh
+`f0c7efd2aceb2aaa`**, **pixel `7d85c9cab3c80721`**.
+
+The dump is a **depth-only mesh prepass**, not a colour material:
+
+- blend disabled on all eight targets, write mask 0;
+- `NumRenderTargets: 0`;
+- depth enable/write, `DepthFunc 4` (LESS_EQUAL), stencil off;
+- cull 3 (none), fill 3 (solid), front counter-clockwise;
+- depth format **55 = DXGI_FORMAT_D16_UNORM**, samples 1;
+- `MeshLayout { threads: 128, max_vertices: 128, max_primitives: 128,
+  vertex_dwords: 8 }`, `expanded=false`;
+- host: **mesh fallback**, `"host mesh pipeline, run as compute"`, shaders
+  `[mesh f0c7, pixel 7d85]`.
+
+It draws the world's depth prepass for opaque geometry: the mesh program
+expands 128 vertices/primitives per group, the pixel stage writes depth only
+(no colour targets), and the host runs the mesh program as 128-thread
+compute plus a fallback vertex/pixel draw.
+
+**Correction to the 32-draw reading:** the 41.80 ms entry is **490
+commands/frame** (85.3 µs each, longest 3.88 ms), not 32 draws. The
+32-command entry is the other mesh pair `7eefb872d56bb1d8` +
+`8c5512c9589ff899`, **9.24 ms / 32 commands = 288.8 µs/draw**, which is the
+opaque colour candidate (six render targets in the slow-list listing). If a
+different run has 32 draws of the `f0c7` pass, that is 1.31 ms/draw; the
+timing run we have is 490.
+
+Why 41.8 ms: 490 depth-only draws at 1280x720; the mesh fallback expands a
+128-vertex/128-primitive group per draw, and the depth fill/alpha work runs
+for each, with 490 command boundaries. It is not one hot shader: the
+longest single command is 3.88 ms, and the total is the sum of 490
+85 µs commands.
+
+Native path: a 32-lane compute cull/expand pass writing a compact
+vertex/index buffer, then one or a few indirect **depth-only** draws (no
+colour targets, D16 depth). This removes the mesh fallback compute and 489
+command boundaries; the depth fill remains. Target: **≤0.085 ms/draw** for
+490 draws (41.8 ms/frame), or ≤0.289 ms/draw for the 32-draw colour pair
+(9.24 ms); no native A/B was run.
+
+Verdict: **measurement only, no code change**; dump instrumentation
+reverted, stable binary restored.

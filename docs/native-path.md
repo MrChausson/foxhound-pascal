@@ -1,4 +1,12 @@
 # Native Pascal path for the world's opaque mesh material
+> **Correction (2026-11-30):** the 41.80 ms mesh pair `f0c7efd2` +
+> `7d85c9ca` is a **depth-only prepass** (0 render targets, D16 depth, 490
+> commands), not the colour material. The 32-command colour pair is
+> `7eefb872` + `8c5512c9` at 9.24 ms (288.8 µs/draw); the colour design
+> below applies to that pair, while the depth prepass needs only the
+> compute cull/expand and a depth-only draw. The 41.8 ms/490 = 0.085 ms/draw
+> number is the depth-pass target; the colour target is 0.289 ms/draw.
+
 
 ## The material and the number to beat
 
