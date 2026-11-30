@@ -339,8 +339,7 @@ The flag did run (bake source lines: `sources=9-16 current=7-8`, own pass
 active), but no 4,292-draw frame was reached: the run stopped on the 128 MiB
 host guard at 3,244 draws. The 676.1 ms frame draws 1,048 fewer objects, so it
 is not a matched win; per draw it is 0.208 vs 0.216 ms, within scene noise.
-Verdict: **revert** (`05c77100`-style revert; the pre-bake binary is
-restored). No matched 4,292 A/B, no evidence to keep the extra path.
+Verdict: **revert** (commit `26b56356`; the pre-bake binary is restored). No matched 4,292 A/B, no evidence to keep the extra path.
 
 ### RAW_CHECK=2
 
