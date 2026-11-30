@@ -412,6 +412,9 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+    if crate::host::attrib_on() {
+        crate::host::ATTRIB_PIPELINE_US.fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 const NOT_QUEUED: u8 = 0;

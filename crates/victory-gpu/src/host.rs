@@ -807,6 +807,17 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// newer sent; the next send ends that idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// With `VICTORY_ATTRIB=1`: the time spent in the host's Present call and
+/// waiting for a host pipeline being made, and the card clock's three parts
+/// from the last frame line. Off: the counters stay zero.
+pub(crate) fn attrib_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ATTRIB").is_some())
+}
+pub(crate) static ATTRIB_PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static ATTRIB_PIPELINE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ATTRIB_CARD: std::sync::Mutex<[f64; 3]> = std::sync::Mutex::new([0.0; 3]);
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -884,6 +895,7 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    *ATTRIB_CARD.lock().unwrap_or_else(|e| e.into_inner()) = [idle, behind, (idle - behind).max(0.0)];
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
@@ -9506,11 +9518,14 @@ fn submit_split_line(frames: f64, frame_ms: f64, gpu_ms: f64, back_ms: f64) {
         let list = (ms[2] - ms[6]).max(0.0);
         let refresh = (ms[6] - asset).max(0.0) + ms[8];
         let back = back_ms;
-        let other = frame_ms - gpu_ms - list - refresh - back - asset;
+        let present = ATTRIB_PRESENT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+        let pipeline = ATTRIB_PIPELINE_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+        let title_idle = ATTRIB_CARD.lock().map(|c| c[2]).unwrap_or(0.0);
+        let other = frame_ms - gpu_ms - list - refresh - back - asset - present - pipeline - title_idle;
         tracing::info!(
             "attribution (VICTORY_ATTRIB=1): frame {frame_ms:.1} ms = GPU {gpu_ms:.1} + list {list:.1} + refresh {refresh:.1} + \
-             copy-back {back:.1} + asset-wait {asset:.1} + other {other:.1}; list phase {:.1}, refreshes inside {:.1}, \
-             write-watch ask {:.1}, prep all {all:.1}",
+             copy-back {back:.1} + asset-wait {asset:.1} + present {present:.1} + pipeline {pipeline:.1} + title-idle {title_idle:.1} + \
+             other {other:.1}; list phase {:.1}, refreshes inside {:.1}, write-watch ask {:.1}, prep all {all:.1}",
             ms[2],
             ms[6],
             ms[8],
@@ -11961,6 +11976,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            let attrib_present = if attrib_on() { Some(std::time::Instant::now()) } else { None };
             // A first start's frames that lack the pipelines being made: the
             // last whole picture stays (`crate::pipeline::hold_present`).
             if !crate::pipeline::hold_present() {
@@ -11993,7 +12009,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
-            showing.end();
+                        if let Some(at) = attrib_present { ATTRIB_PRESENT_US.fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed); }
+showing.end();
             Some(black)
         }
     }
