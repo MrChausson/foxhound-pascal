@@ -1,5 +1,13 @@
 # Where the frame's GPU time goes (GTX 1080 Ti, stable profile)
 
+> **Baseline retired (2026-11-30):** the old `1.59 fps / 629.8 ms / 3,163
+> draws` sample is not a comparison point any more. It predates the current
+> block gate and memory state and cannot be reproduced; the same
+> neighbourhood now measures **929.4 ms at 4,292 draws** (`VICTORY_ATTRIB`,
+> gate off) or 3,619.9 ms at 3,669 with the gate on. Use the 4,292-draw
+> frame; the 629.8 ms figure is historical only. See `PASCAL-AB.md`
+> Phase 0b/0c.
+
 The stable frame is 1.5-1.7 fps (600-660 ms). The CPU side has been the
 subject of the ring/port/guard work; this is the card's side. Run with:
 

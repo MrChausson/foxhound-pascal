@@ -215,3 +215,12 @@ The desktop crash was a host OOM (`Out of memory: Killed process main`,
 skinning and with RT shadows, while 14,917 textures wait and 29,116 are
 uploaded: the stipple is texture streaming, not the wave64 skinning or RT.
 The 32 GB host / 11 GB card are at their limit. See `gpu-timing.md`.
+
+## Baseline retired (2026-11-30)
+
+The `1.59 fps / 629.8 ms / 3,163 draws` sample is retired: it predates the
+current block gate and memory state and cannot be reproduced. The reference
+is now **929.4 ms at 4,292 draws** (`VICTORY_ATTRIB`, gate off), with the
+gate-on 3,669-draw case at 3,619.9 ms recorded separately. The title-idle
+gap at 6,000+ draws is the title's own streaming limiter, not a residency
+or gate wait (see `PASCAL-AB.md` Phase 0c).

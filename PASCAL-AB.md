@@ -241,3 +241,54 @@ not 5x. The 3,669/3,619.9 frame is not comparable with the old 3,163/629.8
 sample: gate-off at 1,331 draws is already 1,244.5 ms, so the 5x is the
 scene/streaming state, not the gate. Verdict: **keep the gate**; retire the
 629.8 ms baseline until the same scene is reproduced.
+
+## Phase 0c
+
+### Title idle versus our state
+
+The 3.1 s title-idle gap at 4,238.1 ms / 3,439 draws (10.5 GB budget run) is
+not explained by a layer wait: the same five-second window shows only
+milliseconds in every call we own.
+
+| Signal | 9,216 MB budget, 4,292 draws | 10,500 MB budget, 3,439 draws |
+|---|---:|---:|
+| total | 929.4 ms | 4,238.1 ms |
+| title idle | 2.8 ms | 3,142.5 ms |
+| GPU | 387.0 ms | 370.6 ms |
+| refresh | 184.7 ms | 230.4 ms |
+| copy-back | 208.8 ms | 313.6 ms |
+| asset/stream wait | 32.4 ms | 3.5 ms |
+| present | 0.2 ms | 6.1 ms |
+| pipeline wait | 0.0 ms | 0.0 ms |
+| `MakeResident` (`resident`) | 16,000 calls, 2.0 ms total, 0.2 ms longest | same shape, ms |
+| `mapped` (card memory until mapped) | 15,200 calls, 11,512 ms since start, 0.76 ms avg, 59.3 ms longest | same shape |
+| texture queue lock | 6 ms / 5 s | 5 ms / 5 s |
+| texture blocks | 9 x 64 MB, 31-35 textures waiting | 9 x 64 MB, 31-35 waiting |
+| copy-queue waits | 0.0 fetched, 0.0 waits | 0-1 waits, 0.1 ms |
+| host-copy waits | 0.0 ms | 0.1 ms |
+
+The 3,142.5 ms gap is not a residency answer we delay: 15,200 `mapped`
+answers take 11.5 s over the whole run (0.76 ms each), and `resident` takes
+2.0 ms in total. It is not the texture gate (9 blocks, 329 MB free, no block
+made) or a lock (5-6 ms/5 s) or the present (6.1 ms). The title is idle
+between submissions, in its own streaming/loader; our layer's waits are
+under 20 ms in that window.
+
+### A/B: looser VRAM budget
+
+Gate off in both runs, same guard. The 10.5 GB budget run did **not** shrink
+the title-idle gap; it grew from 2.8 ms (4,292 draws) to 3,142.5 ms
+(3,439 draws), and the frame grew from 929.4 to 4,238.1 ms. The scenes did
+not match at draw count, so this is not a clean matched A/B; it is still
+enough to reject "the gate is starving the title": with the gate off and
+more budget the gap did not fall. The title's own streaming limiter is the
+remaining explanation.
+
+### Baseline retirement
+
+The old **629.8 ms / 3,163 draws** figure is retired from the docs: it
+predates the current block gate/memory state and cannot be reproduced. The
+reference is now **929.4 ms / 4,292 draws** (gate off), with the gate-on
+3,669-draw case at 3,619.9 ms kept separately. `docs/gpu-timing.md` and
+`docs/findings.md` point at the new reference and say why the old one is
+gone.
