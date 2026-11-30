@@ -318,3 +318,36 @@ scene is different; no matched gain. Refresh was not lower (198.8-289.0 vs
 Verdict: **revert**. The host heaps are warmed, but the steady refresh did not
 fall and no 4,292-draw A/B was reached; commit `05c77100` reverts it and the
 pre-warm binary is restored.
+
+## BAKE_WORLD_OWN / RAW_CHECK
+
+### BAKE_WORLD_OWN
+
+Implemented behind `VICTORY_BAKE_WORLD_OWN=1` (default off, commit
+`865fa2f9`): a bake draw whose own textures `bring_bake_sources` can name
+(`VICTORY_BAKE_SOURCES`, already in the tree) runs that pass first and skips
+the general due queue. The tree already had the own-source pass; El1xr's
+missing part was making it own *only*.
+
+| Sample | Draws | Total ms | Refresh ms | GPU ms |
+|---|---:|---:|---:|---:|
+| Phase 0b reference | 4,292 | 929.4 | 184.7 | 387.0 |
+| BAKE_WORLD_OWN | 3,244 | 676.1 | 91.2 | 293.9 |
+| BAKE_WORLD_OWN (next interval) | not matched | 987.4 | 345.4 | 299.9 |
+
+The flag did run (bake source lines: `sources=9-16 current=7-8`, own pass
+active), but no 4,292-draw frame was reached: the run stopped on the 128 MiB
+host guard at 3,244 draws. The 676.1 ms frame draws 1,048 fewer objects, so it
+is not a matched win; per draw it is 0.208 vs 0.216 ms, within scene noise.
+Verdict: **revert** (`05c77100`-style revert; the pre-bake binary is
+restored). No matched 4,292 A/B, no evidence to keep the extra path.
+
+### RAW_CHECK=2
+
+Not ported as a second check: this tree already clamps **every** indirect
+record, including records shaders wrote. `draw.rs::execute_indirect` goes to
+`batched` / `indirect::bound` / `bound_ahead` after `args.refresh`; the clamp
+shader (`indirect.rs` `SOURCE`) enforces the budget and the same limits
+(2^24 vertices/instances, 2^26 vertex instances, 65,535 groups, mesh 2^22).
+There is no raw bypass for El1xr's 8-9 s freeze to take, so the flag would be
+a no-op. Verdict: **keep native** — no code change, no A/B needed.
