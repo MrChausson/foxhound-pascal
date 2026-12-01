@@ -1032,3 +1032,40 @@ ms also changed the world's draw count (content), and the below-S profile
 broke world acceptance and raised GPU time. These fields are not a clean GPU
 lever without a fixed-frame replay harness; no game files were touched and
 the stable binary is unchanged.
+
+## Fixed-scene measurement harness and the noise floor
+
+Built as a measurement tool only (`67ae9c838`; no optimisation). `VICTORY_HARNESS=1`
+with `VICTORY_HARNESS_FRAMES=N`, `..._WARM=K`, `..._SPREAD=P` and
+`..._REPORT=<file>`: after the depth-prepass pipeline (`f0c7efd2`) first
+binds, the layer waits for K consecutive accepted frames whose draws are
+within P% and whose texture-queue due count is stable, then captures N
+frames, writes each frame's ms/draws/due plus median/p10/p90 and a
+`verdict=OK|REFUSE`. If the captured draws vary by more than P%, the report
+says `REFUSE` and the number is not used for attribution. The camera is held
+(no rotation key), the spot is the opening world, cull 8.0, guards on,
+captures off. `VICTORY_HARNESS_FORCE=1` skips the stability wait and is used
+only to measure the noise floor.
+
+With stability on (P=5%, K=4-6), **no stable window was found** in several
+short runs: accepted draws moved 1,074 -> 3,029 and gaps up to 2.9 s, and the
+guard fired before K stable frames. The harness therefore refuses the
+current "steady" scene.
+
+Noise-floor pair: the same scene run twice back to back, no code change,
+N=4, force mode, cull 8.0, 512 MiB host guard:
+
+| run | frame ms | median | p10 | p90 | draws | draw spread | verdict |
+|---|---|---:|---:|---:|---|---:|---|
+| 1 | 1,099.5 / 569.8 / 753.4 / 925.7 | **925.7** | 569.8 | 1,099.5 | 1,689 / 1,506 / 1,538 / 1,544 | 11.85% | REFUSE |
+| 2 | 825.7 / 944.2 / 1,126.3 / 1,051.8 | **1,051.8** | 825.7 | 1,126.3 | 1,074 / 1,179 / 1,335 / 3,029 | 146.44% | REFUSE |
+
+**Noise floor: 126.1 ms** between the two back-to-back medians (13.6%);
+within-run p10-p90 spans 301-530 ms, and draw counts vary 12-146%. The
+harness refused both runs. No A/B smaller than **126 ms** (and no run whose
+draw count moves more than a few percent) can be attributed; the earlier
+557-1,172 ms spread is confirmed as run-to-run noise, not a code effect.
+
+Verdict: **keep the harness, keep no optimisation.** All prior A/B verdicts
+below the noise floor are unproven and must be re-measured with a stable
+scene or a replay/fixed-frame harness before any port is judged.
