@@ -828,3 +828,45 @@ are already in this tree, (a) moves no number, and (d) belongs to the
 launcher tree. The 4,292 A/B itself is not stable enough to attribute
 changes smaller than the 557-1,172 ms run spread; a replay/fixed-frame
 harness is needed before the next port.
+
+## T17 checked: merge blocked, water slots ported, WC_BAR already here
+
+**(a) `32a688ad` / origin-main merge: blocked, not merged.** This fork and
+`readmet3xt-lab/foxhound` have **no merge base**: `HEAD`'s root is
+`b364baa70` (`foxhound 0.2.0-pre.3`) and `origin/main`'s is `4000506a1`.
+`git merge --allow-unrelated-histories origin/main` produced **82 add/add
+conflicts across 108 files, 16,067 deletions** (the whole Pascal tree
+differs); a merge would take origin's tree over this fork. The v0.8.1
+commits also differ by hash (`6c67166d` here, `e9e8f8dd` upstream). T17's
+cherry-pick of `32a688ad` built and ran: 3,946 draws / 711.6 ms and 3,947 /
+527.4 ms, no number moved; its `Name` table covers the ambient resolve/
+radiance/air/miss programs, **not the `f0c7` mesh pair**, so the T5 unnamed
+programs would not gain names from it. No merge, no code.
+
+**(b) `e46781c8` water tile slots: ported (`43992550`).** New
+`crates/victory-shader/src/emit/water_tile_slots.rs` (one list slot a lane,
+same container digest and 2,112-byte program hash as our `water_tile_append`),
+`emit::host_form`, the `VICTORY_WATER_TILE_SLOTS` cache key, the offline
+`translate` call, and the fifth TransmissionVolumetrics digest
+`c4 0b d9 53…` in the wave-wide allowlist. Our existing `water_tile_append`,
+DS `_rtn_` carry and `LdsOrder` stay as the `VICTORY_WATER_TILE_SLOTS=0`
+fallback. Build: release, Windows target, clean. A/B at cull 3.0 (3 world
+frames >=4,000, guards on, captures off): slots-on run reached only
+**1,254 draws / 820.4 ms** (last frame; no 4k world accepted), against the
+stable baseline's **4,166 / 557.0 ms** and **4,087 / 977.0 ms** — the
+run-to-run spread is larger than the water change. **Keep for the wave32
+slot correctness**, not for an fps number.
+
+**(c) `7b26ecba` / `673151e3`: already present.** WC_BAR is in `shadow.rs`
+from `b364baa70`/`d871a99fd`, with the later `VICTORY_WC_BAR_MIN_KB`; the
+let-go CBV buffer pool is `4349ab56e`'s `ExactStore`. A `VICTORY_WC_BAR=1`
+run at 3,436 draws was 1,172.1 ms with **237.2 ms copy-back** (reference
+208.8) — no gain, leave it off. No port.
+
+**No-port items recorded:** `VICTORY_SKIP_PIPELINES` is implemented and
+wired (`pipeline.rs:636/648`); `e8d6920d` is a Windows `.cmd` profile,
+`f393a86d` needs `windowup.rs`/`ramline.rs` absent here, and `673151e3`
+targets the `native/crates/vilocity-gpu` layout. None ported.
+
+Verdict: **keep (b) only**; (a) is blocked by unrelated histories, (c) was
+already present and stays off, and the do-not-port items are unchanged.
