@@ -1131,3 +1131,42 @@ generation, with catch-up before a later flight overwrites; expected
 Verdict: **keep the opt-in walk diagnostics; keep no optimisation.** Route 2
 is rejected on evidence; deferred landing is the next route to build and
 measure, with this noise floor and the two-thread accounting above.
+
+## Replay gate for the 387 ms GPU: blocked by the recorder
+
+Premise accepted: the 387.0 ms "GPU" in Phase 0b comes from a mode that
+submits each list separately, waits the fence after each and writes 4,292
+timestamps a frame; the probe manufactures the non-overlap it reports. The
+named posts also sum to ~498 ms for a 387 ms GPU, so the attribution does
+not close. The intended check is `VICTORY_RECORD` + `victory replay`:
+`--loops 5 --pace 0` for the real card span, a pace sweep for saturation vs
+starvation, single `--skip-shader` posts, and `--timing detailed` minus
+default for the probe cost. Gate written in advance: pace-0 span >=300 ms
+means the card is saturated and phase D applies; collapse under 200 ms means
+the 387 ms is an artefact and the plan reorders to CPU first.
+
+**Blocker.** `victory replay` is `#[cfg(all(windows, feature = "diagnostics"))]`
+(`apps/victory/src/main.rs:158`) and the `VICTORY_RECORD` recorder is
+diagnostics-only (`host.rs:1141`). Both release+`--features diagnostics`
+and `--profile diag --features diagnostics` builds were made and installed.
+With `VICTORY_RECORD=<folder>` (`ALWAYS=1`, `AT=240`, `FRAMES=1`) the folder
+and a 432 KB `shaders.bin` are created, the log says "frame recorder on",
+and **0.9 s later the title crashes**: unhandled exception `0xc0000005` in
+`d3d12core.dll+0x5910ed` (read of an unmapped address) while the recorder's
+device hooks are handling unimplemented pipeline-creation methods (slots
+`0x218`/`0x1c8`). WER writes a crash log; no `frame.bin`, no `notes.txt`.
+Without `ALWAYS` the recorder still installs the same hooks at device
+creation and behaves the same. No `frame.bin` exists anywhere under
+`/home/faster` or `/run/media/faster`: the `captures/*` folders are
+`VICTORY_CAPTURE` image/ops dumps, not replay captures.
+
+Therefore none of the four requested numbers (pace-0 span, pace sweep,
+skip-shader deltas, timing-delta) could be taken. The gate is **not
+evaluated**: do not treat 387 ms as proven card saturation, and do not
+start phase D on it. The next step is a tooling fix — defer the recorder's
+device hooks until the capture trigger so boot pipeline creation is not
+intercepted — then re-run this same gate. This is a measurement-tool
+blocker, not evidence for either CPU-first or GPU-first.
+
+Verdict: **no optimisation, no behaviour change**; the stable release
+binary (without diagnostics hooks) is restored; game files untouched.
