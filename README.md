@@ -11,9 +11,15 @@ Port local de [FoxHound](https://github.com/readmet3xt-lab/foxhound), lui-même 
 
 Le port atteint le monde 3D, affiche la plage d'ouverture et laisse le personnage visible, mais **il
 n'est pas encore fluide ni validé sur une longue session de jeu**. Les menus tiennent 30 fps ; la
-première scène chargée mesurée tient 2 à 3 fps à 720p (4 500 draws, GPU 105-130 ms, préparation
-110-150 ms). Les runs restent des tests headless automatisés, pas une preuve de gameplay
-entièrement contrôlable.
+scène de monde mesurée tourne entre **1,3 et 1,6 fps** à 960x540 (4 292 draws, frame 929 ms). Les
+runs restent des tests headless automatisés, pas une preuve de gameplay entièrement contrôlable.
+
+> **Ce que la mesure a établi (30/11 - 01/12).** La frame n'est pas un maximum, c'est une **somme** :
+> `929,4 ms ≈ GPU 387,0 + CPU 539,3`, avec un résidu de 3,1 ms, soit 0,3 % de recouvrement. L'hôte
+> attend la fence après chaque soumission : la carte est inactive pendant toute la préparation, et
+> la préparation attend la carte. Conséquence : même avec un GPU infiniment rapide la frame reste à
+> 539 ms, et même avec un CPU infiniment rapide elle reste à 387 ms. Le journal complet des mesures
+> est dans [`PASCAL-AB.md`](PASCAL-AB.md), le plan qui en découle dans [`PLAN.md`](PLAN.md).
 
 > **Blocage connu (29/11).** Sept programmes compute du monde font encore déborder la pile des
 > workers de pipelines (1 Gio ne suffit pas) dans la compilation vkd3d-proton. L'un d'eux est
@@ -222,7 +228,31 @@ Les fichiers sont conservés dans `~/.cache/victory/cache/pipelines`.
 
 ## Dernières mesures
 
-GTX 1080 Ti, profil Series S, sortie 1280x720, rendu 853x480, fallback FidelityFX, 29/11/2026 :
+### Décomposition de la frame (01/12/2026, 4 292 draws, 929,4 ms)
+
+| Poste | ms | part | Ce que c'est |
+|---|---:|---:|---|
+| GPU | 387,0 | 41,6 % | travail de la carte, détaillé plus bas |
+| copy-back | 208,8 | 22,5 % | recopie vers l'hôte de ce que les shaders écrivent (37,7 Mo/frame) |
+| refresh | 184,7 | 19,9 % | refresh des copies hôte de la mémoire du titre avant soumission |
+| other | 97,5 | 10,5 % | travail du thread de soumission hors compteurs |
+| asset / streaming | 32,4 | 3,5 % | attente de résidence |
+| list | 15,9 | 1,7 % | traduction des listes de commandes |
+
+Le GPU ne dépend pas du nombre de draws : 353 ms à 1 331 draws, 365 à 3 669, 358 à 6 891. C'est du
+coût fixe de dispatch et d'émulation, pas du raster. Les postes les plus lourds côté carte :
+
+| Programme | ms | commandes | Rôle |
+|---|---:|---:|---|
+| mesh `f0c7` + pixel `7d85` | 41,80 | 490 | prepass profondeur seul (D16), 85,3 us/draw |
+| compute anonyme `90a0692a` | 19,03 | 3 | non identifié |
+| compute anonyme `72f552f4` | 13,83 | 1 | non identifié |
+| `CS_PedStandardSkinning_5` | 12,52 | 18 | skinning piétons, forme 64 lanes |
+| `CS_DepthCopy` | 12,51 | 3 | copie de depth |
+
+### Série du 29/11
+
+GTX 1080 Ti, profil Series S, sortie 1280x720, rendu 853x480, fallback FidelityFX :
 
 | Scène | Résultat |
 |---|---|
@@ -241,8 +271,9 @@ et le garde VRAM arrête encore les runs après quelques frames stables.
 
 ## Limites connues
 
-- **Performance insuffisante** : 3 fps au mieux dans le monde ; le thread de préparation reste
-  dominé par les copies et readbacks de la mémoire du titre, et 4 500 draws coûtent 105 ms de GPU.
+- **Performance insuffisante** : 1,6 fps au mieux dans le monde ; la frame est la somme du CPU et
+  du GPU (929 ms = 387 + 539) parce que l'hôte attend la fence après chaque soumission. 393 ms de
+  comptabilité mémoire (copy-back + refresh) ne dépendent pas de la carte.
 - **Sept compute shaders non compilés** : la pile vkd3d-proton déborde même à 1 Gio. Ils restent
   hors du run ; l'un d'eux est l'upscaler interne du titre, d'où le fallback FidelityFX.
 - **Pas de session longue validée** : le garde VRAM arrête les runs vers 9,6-10 Go ; stabilité,
@@ -257,20 +288,31 @@ et le garde VRAM arrête encore les runs après quelques frames stables.
 
 ## Pistes prioritaires
 
-1. **Mémoire du titre en place** : 411 à 476 des fenêtres refusées (run own26) sont une seule
-   fenêtre de 4 Mo posée sur des dizaines de régions `MEM_MAPPED` de 64 Kio, chacune commitée et
-   accessible en écriture ; 91 à 113 ne sont pas commitées. Un seul buffer D3D12 ne peut pas couvrir
-   des pages éparpillées, et les tile mappings dans un heap ouvert sur la mémoire du titre sont
-   refusés par le pilote (ils retirent le device). Deux voies : faire allouer par `xmem` les fenêtres
-   du page pool de façon contiguë (une section, indices consécutifs), ou garder les copies et les
-   accélérer (copies GPU par runs de 64 Kio, sans memcpy CPU ni garde). C'est le levier vers 30 fps.
-2. **Déborder la pile vkd3d** : identifier si la récursion est dans `victory-shader` ou dans le
-   compilateur DXIL de vkd3d-proton, puis aplatir le DXIL émis ou corriger la récursion. Cela
-   restaurerait l'upscaler interne et les effets manquants.
-3. **Exposition et tone map** : comparer `VICTORY_TONEMAP=off|log` et l'exposition du titre pour
-   éliminer la saturation du ciel et le rectangle blanc.
-4. Valider une session de gameplay contrôlable et stable, puis seulement envisager la génération
-   d'images.
+L'ordre vient d'une revue à dix experts (GPU bas niveau, portage console, rétro-ingénierie, Rust,
+compilateur de shaders, mémoire virtuelle, profilage, recompilation, assets, sceptique). Le détail
+et les portes de décision sont dans [`PLAN.md`](PLAN.md).
+
+1. **Mesurer juste avant de dépenser des mois.** Le 387 ms de GPU est produit par un mode qui soumet
+   chaque liste séparément, attend la fence et écrit 4 292 timestamps par frame : la sonde fabrique
+   l'absence de recouvrement qu'elle prétend mesurer, et les postes nommés somment à 498 ms pour un
+   GPU à 387. Quatre replays (`--pace 0/30/60/120/300`, `--skip-shader`) tranchent en un après-midi.
+2. **Rendre au titre son budget mémoire.** `XMemGetWorkingSetStatistics` annonce la bonne limite
+   (13,5 Go) mais renvoie le `PagefileUsage` du processus (27 Go) et ne refuse jamais une
+   allocation : le titre se croit deux fois au-dessus de son budget et ne s'auto-évince pas. C'est
+   l'origine probable des 21 Go de mémoire partagée et des runs qui meurent à 175 s.
+3. **Settler à la pièce de 64 Kio** au lieu du span de copie : `stale_under_flights` fusionne toutes
+   les plages d'une copie en (min,max), donc un octet à chaque extrémité d'un buffer de plusieurs Mo
+   settle la copie entière, et le pipeline de flights dégénère en série. Attendu : 929 -> 430-550 ms.
+4. **Mémoire du titre en place** (en réserve) : 1 084 fenêtres refusent l'in-place, dont 369 en pages
+   éparpillées ; `OpenExistingHeapFromFileMapping` refuse notre pool en `SEC_RESERVE`. C'est la piste
+   qui supprime les 393 ms à la racine, à condition qu'une architecture qui n'a pas de copie du tout
+   ne la rende pas inutile — voir [lowtide-vi](https://github.com/tsssgoofy/lowtide-vi).
+
+## Documentation
+
+- [`PASCAL-AB.md`](PASCAL-AB.md) — journal de mesures : chaque tâche, son chiffre, son verdict
+  (garder / revertir), y compris les impasses prouvées.
+- [`PLAN.md`](PLAN.md) — le plan en phases, avec les portes de décision et les chiffres attendus.
 
 ## Crédits et licence
 

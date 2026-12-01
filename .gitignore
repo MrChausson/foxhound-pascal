@@ -78,3 +78,4 @@ Thumbs.db
 .DS_Store
 # The D3D12 Agility SDK runtime scripts\get-d3d12.ps1 fetches (Microsoft's, not part of this repository)
 /agility/
+QUEUE.md
