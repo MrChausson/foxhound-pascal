@@ -677,6 +677,20 @@ fn mesh_kept(pipeline: usize) -> bool {
     last.as_bytes().contains(&hash[15]) && (before.is_empty() || before.as_bytes().contains(&hash[14]))
 }
 
+/// Set when the depth-prepass mesh pipeline first binds: the world has
+/// begun, and the fixed-scene harness may start warming and capturing.
+static WORLD_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn note_world(name: &str) {
+    if name.contains("f0c7efd2aceb2aaa") {
+        WORLD_READY.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn world_ready() -> bool {
+    WORLD_READY.load(Ordering::Relaxed)
+}
+
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
@@ -2103,6 +2117,7 @@ impl State {
             self.host_pipeline = pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, pso, &p.root);
+            note_world(&p.name);
         }
         for stage in stages {
             let t = stage.translated();

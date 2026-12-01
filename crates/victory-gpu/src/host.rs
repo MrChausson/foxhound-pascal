@@ -11062,6 +11062,35 @@ impl Meter {
     /// leaves with 0 so a test script can read it in seconds, not minutes.
     fn maybe_exit_after_world(&mut self) {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        // Fixed-scene measurement harness: wait for the draw count and the
+        // texture queue to settle, then time N consecutive frames and report
+        // their spread. `VICTORY_HARNESS=1`; no exit hook is needed with it.
+        struct Harness {
+            recent: Vec<(f64, f64)>,
+            capture: Vec<(f64, u64, u64)>,
+            capturing: bool,
+            samples: usize,
+        }
+        static HARNESS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static HARNESS_N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static HARNESS_WARM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static HARNESS_SPREAD: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        static HARNESS_FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static HARNESS_STATE: std::sync::OnceLock<std::sync::Mutex<Harness>> = std::sync::OnceLock::new();
+        let harness = *HARNESS_ON.get_or_init(|| std::env::var_os("VICTORY_HARNESS").is_some_and(|v| v == "1"));
+        if harness && !crate::draw::world_ready() {
+            return;
+        }
+        let hn = *HARNESS_N.get_or_init(|| std::env::var("VICTORY_HARNESS_FRAMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16));
+        let hw = *HARNESS_WARM.get_or_init(|| std::env::var("VICTORY_HARNESS_WARM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6));
+        let hspread = *HARNESS_SPREAD.get_or_init(|| std::env::var("VICTORY_HARNESS_SPREAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3.0));
+        let force = *HARNESS_FORCE.get_or_init(|| std::env::var_os("VICTORY_HARNESS_FORCE").is_some_and(|v| v == "1"));
+        fn quantile(mut v: Vec<f64>, q: f64) -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            if v.is_empty() { return 0.0; }
+            let at = ((v.len() - 1) as f64 * q).round() as usize;
+            v[at]
+        }
         static WANT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         static LAST: AtomicU64 = AtomicU64::new(0);
         static FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -11075,7 +11104,7 @@ impl Meter {
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .unwrap_or(0)
         });
-        if want == 0 {
+        if want == 0 && !harness {
             return;
         }
         // A frame the probe found black is a loading or transition frame,
@@ -11106,7 +11135,82 @@ impl Meter {
         if LAST_PRESENT_BLACK.load(Relaxed) || this < min || gap > std::time::Duration::from_millis(max_ms) {
             FRAMES.store(0, Relaxed);
             ACCEPTED_NS.store(0, Relaxed);
+            if harness {
+                let mut h = HARNESS_STATE.get_or_init(|| std::sync::Mutex::new(Harness { recent: Vec::new(), capture: Vec::new(), capturing: false, samples: 0 })).lock().unwrap_or_else(|e| e.into_inner());
+                h.recent.clear();
+                h.capture.clear();
+                h.capturing = false;
+            }
             return;
+        }
+        if harness {
+            let due = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Relaxed) as f64;
+            let mut h = HARNESS_STATE.get_or_init(|| std::sync::Mutex::new(Harness { recent: Vec::new(), capture: Vec::new(), capturing: false, samples: 0 })).lock().unwrap_or_else(|e| e.into_inner());
+            h.recent.push((this as f64, due));
+            h.samples += 1;
+            if h.samples % 8 == 0 && std::env::var_os("VICTORY_HARNESS_DEBUG").is_some() {
+                let tail = &h.recent[h.recent.len().saturating_sub(4)..];
+                tracing::info!(
+                    draws = format_args!("{:?}", tail.iter().map(|x| x.0 as u64).collect::<Vec<_>>()),
+                    due = format_args!("{:?}", tail.iter().map(|x| x.1 as u64).collect::<Vec<_>>()),
+                    "mesh harness samples"
+                );
+            }
+            if h.recent.len() > hw * 2 { h.recent.remove(0); }
+            if !h.capturing && (force || h.recent.len() >= hw) {
+                let tail = &h.recent[h.recent.len().saturating_sub(hw)..];
+                let dmax = tail.iter().map(|x| x.0).fold(f64::MIN, f64::max);
+                let dmin = tail.iter().map(|x| x.0).fold(f64::MAX, f64::min);
+                let qmax = tail.iter().map(|x| x.1).fold(f64::MIN, f64::max);
+                let qmin = tail.iter().map(|x| x.1).fold(f64::MAX, f64::min);
+                let draw_ok = dmin > 0.0 && (dmax - dmin) * 100.0 / dmin <= hspread;
+                let queue_ok = qmax - qmin <= (qmin * 10.0 / 100.0).max(512.0);
+                if force || (draw_ok && queue_ok) {
+                    h.capturing = true;
+                    h.capture.clear();
+                    tracing::info!(
+                        draws = format_args!("{dmin:.0}..{dmax:.0}"),
+                        due = format_args!("{qmin:.0}..{qmax:.0}"),
+                        "mesh harness: scene stable, capturing {hn} frames"
+                    );
+                }
+            }
+            if h.capturing {
+                h.capture.push((gap.as_secs_f64() * 1000.0, this, due as u64));
+                if h.capture.len() >= hn {
+                    let ms: Vec<f64> = h.capture.iter().map(|x| x.0).collect();
+                    let draws: Vec<f64> = h.capture.iter().map(|x| x.1 as f64).collect();
+                    let med = quantile(ms.clone(), 0.5);
+                    let p10 = quantile(ms.clone(), 0.1);
+                    let p90 = quantile(ms.clone(), 0.9);
+                    let dmed = quantile(draws.clone(), 0.5);
+                    let dmax = draws.iter().fold(f64::MIN, |a, &b| a.max(b));
+                    let dmin = draws.iter().fold(f64::MAX, |a, &b| a.min(b));
+                    let spread = if dmed > 0.0 { (dmax - dmin) * 100.0 / dmed } else { 100.0 };
+                    let ok = spread <= hspread;
+                    let mut report = String::new();
+                    for (i, (m, d, q)) in h.capture.iter().enumerate() {
+                        report.push_str(&format!("frame={} ms={m:.3} draws={d} due={q}\n", i + 1));
+                    }
+                    report.push_str(&format!(
+                        "median_ms={med:.3}\np10_ms={p10:.3}\np90_ms={p90:.3}\nmedian_draws={dmed:.0}\ndraw_spread_pct={spread:.2}\nverdict={}\n",
+                        if ok { "OK" } else { "REFUSE" }
+                    ));
+                    tracing::info!(
+                        "mesh harness: {} frames, median {med:.1} ms, p10 {p10:.1}, p90 {p90:.1}, draws {dmed:.0} +/-{spread:.1}% -> {}",
+                        h.capture.len(),
+                        if ok { "OK" } else { "REFUSE" }
+                    );
+                    if let Ok(path) = std::env::var("VICTORY_HARNESS_REPORT") {
+                        let _ = std::fs::write(path, report);
+                    }
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                    let _ = std::io::stderr().flush();
+                    std::process::exit(0);
+                }
+            }
+            drop(h);
         }
         let n = FRAMES.fetch_add(1, Relaxed) + 1;
         if n == 1 {
@@ -11114,7 +11218,7 @@ impl Meter {
         } else {
             ACCEPTED_NS.fetch_add(gap.as_nanos() as u64, Relaxed);
         }
-        if n >= want {
+        if want > 0 && !harness && n >= want {
             // `n - 1` intervals between the accepted frames; the first
             // frame has no interval of its own.
             let ns = ACCEPTED_NS.load(Relaxed).max(1);
