@@ -116,6 +116,7 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+mod water_tile_slots;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -770,6 +771,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 mod water_light_writers;
 mod water_tile_append;
 
+/// Brings a console program into the form this host translates, where one differs from the
+/// program as the title has it: on a host of 32-lane waves the water light's tile lists take
+/// a slot a lane ([`water_tile_slots`]). [`translate`] does this itself; a caller that parses
+/// the container and calls [`emit`] calls this first. Returns whether the program changed.
+pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
+    lower::host_max_wave() == 32
+        && c.digest == water_tile_slots::CONTAINER
+        && water_tile_slots::on()
+        && water_tile_slots::rewrite(native)
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -788,13 +800,22 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    // The water's tile lists, a slot per lane on hosts of 32-lane waves ([`water_tile_append`]).
+    // The water's tile lists, a slot per lane on hosts of 32-lane waves.
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
-        if water_tile_append::on() {
-            water_tile_append::rewrite(&mut native)?;
-        }
-        if water_tile_append::local_plain() {
-            water_tile_append::local_to_plain(&mut native)?;
+        if water_tile_slots::on() {
+            if water_tile_slots::rewrite(&mut native) && std::env::var_os("VICTORY_WATER_WHY").is_some() {
+                eprintln!("WATER-TILE-SLOTS rewritten: one list slot a lane");
+            }
+            if water_tile_append::local_plain() {
+                water_tile_append::local_to_plain(&mut native)?;
+            }
+        } else {
+            if water_tile_append::on() {
+                water_tile_append::rewrite(&mut native)?;
+            }
+            if water_tile_append::local_plain() {
+                water_tile_append::local_to_plain(&mut native)?;
+            }
         }
     }
     if lower::host_max_wave() == 32 && water_light_writers::on() {
@@ -918,11 +939,11 @@ pub fn emit(
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
-        // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
-        // has no barrier, stays on.
+        // Off unless explicitly requested or matched by the narrow one-wave allowlist below.
+        // For a console wave run as two host waves, this form puts group barriers inside
+        // branches and loops; runs 121-124 lost the card in a submission of two programs that
+        // had just moved to it (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane
+        // programs' form below, which has no barrier, stays on.
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
@@ -941,6 +962,7 @@ pub fn emit(
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
                     // Tiled (5dc3b25986622949), Tiled_LocalLights (6f225b641c5b0708).
                     | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
+                    | [0xc4, 0x0b, 0xd9, 0x53, 0x09, 0x6e, 0x88, 0x25, 0xce, 0x64, 0x50, 0xb5, 0x53, 0xf1, 0x23, 0x5c]
                     | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     // Submerged (926c46bab3b86bd6), VolumePortalsOnly (a10179ab7eda0dc3),
                     // as named in the 1.0.2.1 archive. The latter digest is from

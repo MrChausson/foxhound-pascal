@@ -804,6 +804,11 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             Fields::Buffer { data, .. } if name.contains("_atomic_") || name.contains("_store_") => {
                 data.iter().copied().collect()
             }
+            Fields::Ds { data, gds: false, .. }
+                if name.starts_with("ds_") && name.contains("_rtn_") =>
+            {
+                data.to_vec()
+            }
             _ => Vec::new(),
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
@@ -892,19 +897,24 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 if *c == Wave::Base { Wave::Base } else { Wave::Prefix }
             }
             // the reservation: the first lane adds its wave's total to a shared counter
-            (_, [Wave::Total(op)]) if name.contains("_atomic_") => {
+            (_, [Wave::Total(op)])
+                if name.contains("_atomic_")
+                    || name.starts_with("ds_") && name.contains("_rtn_") =>
+            {
                 let want = match op {
-                    Op::AddU => "buffer_atomic_add",
-                    Op::MinU => "buffer_atomic_umin",
-                    Op::MaxU => "buffer_atomic_umax",
-                    Op::MinI => "buffer_atomic_smin",
-                    Op::MaxI => "buffer_atomic_smax",
-                    Op::Or => "buffer_atomic_or",
-                    Op::And => "buffer_atomic_and",
-                    Op::Xor => "buffer_atomic_xor",
-                    _ => "",
+                    Op::AddU => ("buffer_atomic_add", "ds_add_rtn_u32"),
+                    Op::MinU => ("buffer_atomic_umin", "ds_min_rtn_u32"),
+                    Op::MaxU => ("buffer_atomic_umax", "ds_max_rtn_u32"),
+                    Op::MinI => ("buffer_atomic_smin", "ds_min_rtn_i32"),
+                    Op::MaxI => ("buffer_atomic_smax", "ds_max_rtn_i32"),
+                    Op::Or => ("buffer_atomic_or", "ds_or_rtn_b32"),
+                    Op::And => ("buffer_atomic_and", "ds_and_rtn_b32"),
+                    Op::Xor => ("buffer_atomic_xor", "ds_xor_rtn_b32"),
+                    _ => ("", ""),
                 };
-                if name != want || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
+                if (name != want.0 && name != want.1)
+                    || !first_mask(firsts, inst.read(Reg::S(EXEC)))
+                {
                     return Err(TOTAL);
                 }
                 reserved = true;
@@ -1298,6 +1308,9 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
+/// The 32 KiB per-group LDS limit for this host backend, expressed in dwords.
+const HOST_LDS_DWORDS: u32 = 8192;
+
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1340,9 +1353,6 @@ thread_local! {
     /// See [`with_pair_meetings`].
     static PAIR_MEETINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-
-/// LDS dwords a host thread group has (D3D12: 32 KiB).
-const HOST_LDS_DWORDS: u32 = 8192;
 
 /// Runs `f` with the two host waves of each console wave meeting on their own
 /// ([`Lower::meet`]) in console wave64 programs on 32-lane hosts whose thread group holds
@@ -4782,7 +4792,7 @@ impl<'a> Lower<'a> {
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
     /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() {
+        if self.halves.is_none() && (self.local || self.exchange.is_none()) {
             return self.lane_index();
         }
         if let Some(v) = self.clane {
@@ -5056,6 +5066,7 @@ impl<'a> Lower<'a> {
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
     /// block): a group of several console waves has a pair for each.
     fn exchange_pair(&mut self, slot: u32) -> V {
+        debug_assert!(!self.local, "local waves never exchange through LDS");
         if let Some(v) = self.pair {
             return v;
         }

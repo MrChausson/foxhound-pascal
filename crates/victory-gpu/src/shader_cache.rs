@@ -82,6 +82,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
+            "VICTORY_WATER_TILE_SLOTS",
             // (v0.8.1 added VICTORY_LOOPS_WAVE and VICTORY_LDS_FIRST_INIT
             // here. This port does not use either switch, and keeping the
             // old key reuses the cache made before the merge, which avoids
