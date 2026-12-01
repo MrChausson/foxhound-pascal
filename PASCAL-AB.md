@@ -946,3 +946,89 @@ Verdict: **the output-ring cache is dead; stop T19.** This independently
 confirms the earlier 0.0% cache hit rate. The cache and the capture code
 were reverted; the stable water-slots binary is restored; no game files
 touched.
+
+## Title settings object: S/X dump, single-field flips (T22)
+
+`VICTORY_SETTINGS_DUMP` on both profiles (Series S and Series X, 2 s and 6 s
+snapshots) gave **39 differing u32 fields** in the 0x400-byte object (the
+doc's 41 was from a different snapshot state). `VICTORY_SETTINGS_SET=<off>:<X
+value>` flipped one field at a time on the Series S profile; cull 3.0,
+3-frame world sample, both guards on, captures off, one short run each.
+Pictures were not captured, so "picture" below is the draw count and whether
+the world-frame hook fired; no device loss or guard stop occurred in any run.
+
+Baseline: **1,184.1 ms, 3,427 draws, 3-frame world**. Deltas below are the
+world 3-frame ms; rows marked "no" did not accept a world frame (the last
+frame line is used).
+
+| field | S | X | ms (delta vs base) | draws | world |
+|---|---:|---:|---:|---:|---|
+| +0x050 | 1 | 2 | 977.5 (-206.6) | 3281 | yes |
+| +0x054 | 0 | 2 | 945.1 (-239.0) | 3424 | yes |
+| +0x060 | 1 | 2 | 1108.9 (-75.2) | 3556 | yes |
+| +0x068 | 0 | 2 | 1249.9 (+65.8) | 4714 | yes |
+| +0x080 | 0 | 2 | 700.6 (-483.5) | 1502 | no |
+| +0x084 | 1 | 2 | 1305.8 (+121.7) | 3580 | yes |
+| +0x0a8 | 0 | 2 | 1301.9 (+117.8) | 3894 | yes |
+| +0x0b4 | 1 | 0 | 1136.2 (-47.9) | 4145 | yes |
+| +0x0c8 | 1061997773 | 1065353216 | 3092.3 (+1908.2) | 1828 | no |
+| +0x0cc | 0 | 2 | 734.6 (-449.5) | 3008 | yes |
+| +0x0d0 | 0 | 2 | 1431.9 (+247.8) | 4540 | yes |
+| +0x114 | 0 | 1 | 1333.3 (+149.2) | 3331 | yes |
+| +0x128 | 0 | 2 | 1329.8 (+145.7) | 2315 | no |
+| +0x14c | 0 | 1 | 1784.0 (+599.9) | 3710 | yes |
+| +0x150 | 0 | 1 | 1530.9 (+346.8) | 4006 | yes |
+| +0x154 | 0 | 1 | 1226.7 (+42.6) | 3505 | yes |
+| +0x16c | 0 | 1 | 821.5 (-362.6) | 1409 | no |
+| +0x178 | 0 | 1 | 1152.7 (-31.4) | 3510 | yes |
+| +0x180 | 0 | 1 | 1395.7 (+211.6) | 4209 | yes |
+| +0x188 | 1 | 3 | 1102.3 (-81.8) | 3475 | yes |
+| +0x18c | 0 | 2 | 1840.7 (+656.6) | 3771 | yes |
+| +0x190 | 0 | 1 | 1151.4 (-32.7) | 3511 | yes |
+| +0x1b4 | 1 | 2 | 1283.0 (+98.9) | 3504 | yes |
+| +0x1b8 | 1 | 2 | 1277.4 (+93.3) | 3386 | yes |
+| +0x1c0 | 0 | 1 | 592.9 (-591.2) | 848 | no |
+| +0x1cc | 0 | 1 | 994.0 (-190.1) | 3586 | yes |
+| +0x1d0 | 3217031168 | 0 | 684.7 (-499.4) | 1546 | no |
+| +0x1e8 | 1 | 0 | 1185.1 (+1.0) | 3984 | yes |
+| +0x1ec | 3840 | 0 | 0.0 (-1184.1) | 0 | no |
+| +0x1f0 | 2160 | 0 | 0.0 (-1184.1) | 0 | no |
+| +0x224 | 2365587539 | 2365587544 | 2502.5 (+1318.4) | 7528 | no |
+| +0x238 | 1 | 2 | 862.9 (-321.2) | 3793 | yes |
+| +0x23c | 1 | 2 | 792.4 (-391.7) | 1886 | no |
+| +0x240 | 1 | 2 | 1282.2 (+98.1) | 3530 | yes |
+| +0x244 | 1 | 2 | 1166.2 (-17.9) | 3071 | yes |
+| +0x280 | 1 | 2 | 1552.2 (+368.1) | 4677 | yes |
+| +0x284 | 1 | 2 | 877.5 (-306.6) | 1116 | no |
+| +0x298 | 1 | 2 | 1116.4 (-67.7) | 3838 | yes |
+| +0x2a0 | 3735928559 | 3203381950 | 3456.4 (+2272.3) | 7191 | no |
+
+Families by observed effect (draw count is the picture proxy):
+- **Draw distance / crowd / particles** (large draw-count changes):
+  `+0x068` 4,714 draws (+66 ms), `+0x0d0` 4,540 (+248), `+0x150` 4,006
+  (+347), `+0x180` 4,209 (+212), `+0x1e8` 3,984 (~0), `+0x280` 4,677
+  (+368). More objects, more ms — consistent with visibility/crowd controls.
+- **Quality levels with fewer draws and less ms** (candidates, but change
+  content): `+0x050` -207 ms / 3,281 draws, `+0x054` -239 / 3,424,
+  `+0x0cc` -449 / 3,008, `+0x1cc` -190 / 3,586, `+0x238` -321 / 3,793,
+  `+0x298` -68 / 3,838.
+- **Quality levels that cost ms without more draws** (likely shader work):
+  `+0x14c` +600, `+0x18c` +657, `+0x114` +149, `+0x084` +122,
+  `+0x1b4` +99, `+0x240` +98.
+- **Non-quality / structural fields**: `+0x2a0` `deadbeef`/`beefbabe` is a
+  sentinel, `+0x224` a bitmask, `+0x1ec`/`+0x1f0` resolution-like
+  (3840/2160 -> 0), `+0x0c8`/`+0x1d0` floats. Flipping these either stopped
+  world acceptance or changed ms with no clean attribution. `+0x080`,
+  `+0x0c8`, `+0x128`, `+0x16c`, `+0x1c0`, `+0x1d0`, `+0x1ec`, `+0x1f0`,
+  `+0x224`, `+0x23c`, `+0x284`, `+0x2a0` all failed the world hook.
+
+**Below-S profile**: 30 fields with S=1/2 set to 0. Result: no accepted world
+frame; last frame **907.6 ms**, 1,980 draws, GPU **263.8 ms** (+24.8 vs the
+baseline's 239.0), copy-back 166.4 ms. It neither reached a steady world nor
+lowered GPU time.
+
+Verdict: **revert / keep no field.** Every single-field change that lowered
+ms also changed the world's draw count (content), and the below-S profile
+broke world acceptance and raised GPU time. These fields are not a clean GPU
+lever without a fixed-frame replay harness; no game files were touched and
+the stable binary is unchanged.
