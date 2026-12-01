@@ -223,6 +223,21 @@ fn say() {
         s[6],
         s[7]
     );
+    if walk() && WALKED.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        let n = WALKED.load(std::sync::atomic::Ordering::Relaxed) as f64;
+        tracing::info!(
+            walked = n as u64,
+            span_mb = WALK_SPAN.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+            committed_mb = WALK_COMMITTED.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+            holed = WALK_HOLED.load(std::sync::atomic::Ordering::Relaxed),
+            regions_each = format_args!("{:.1}", WALK_REGIONS.load(std::sync::atomic::Ordering::Relaxed) as f64 / n),
+            "in-place reason-4 walk totals"
+        );
+        tracing::info!(
+            bytes_mib = format_args!("{:?}", REFUSED_BYTES.iter().map(|b| b.load(std::sync::atomic::Ordering::Relaxed) >> 20).collect::<Vec<_>>()),
+            "in-place refusals by reason, MiB: 0 placed, 1 not committed, 2 not private/mapped, 3 not read-write, 4 not one region, 5 query failed"
+        );
+    }
 }
 
 /// What a heap is opened on.
@@ -715,6 +730,48 @@ pub(crate) fn committed_whole(at: usize, len: usize) -> bool {
         return true;
     };
     let seen = REFUSED[reason].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    REFUSED_BYTES[reason].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+    if reason == 4 && walk() {
+        let (start, end) = (at, at.saturating_add(len));
+        let mut here = start;
+        let mut committed = 0usize;
+        let mut regions = Vec::new();
+        while here < end {
+            let mut part: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { mem::VirtualQuery(here as *const c_void, &mut part, size_of_val(&part)) };
+            if got == 0 { break; }
+            let base = part.BaseAddress as usize;
+            let size = part.RegionSize;
+            let from = base.max(start);
+            let to = base.saturating_add(size).min(end);
+            if part.State == mem::MEM_COMMIT && to > from { committed += to - from; }
+            regions.push((base, size, part.State, part.Type, part.Protect));
+            here = base.saturating_add(size);
+            if here <= base { break; }
+            if regions.len() >= 12 { break; }
+        }
+        let span = end - start;
+        WALKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        WALK_SPAN.fetch_add(span as u64, std::sync::atomic::Ordering::Relaxed);
+        WALK_COMMITTED.fetch_add(committed as u64, std::sync::atomic::Ordering::Relaxed);
+        WALK_REGIONS.fetch_add(regions.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if committed < span { WALK_HOLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        if WALKED.load(std::sync::atomic::Ordering::Relaxed) <= 8 {
+            tracing::info!(
+                at = format_args!("{start:#x}"), len = span, committed,
+                regions = regions.len(), holed = committed < span,
+                "in-place reason-4 walk: span vs committed pages"
+            );
+            for (base, size, state, kind, protect) in regions {
+                tracing::info!(
+                    base = format_args!("{base:#x}"), size,
+                    state = format_args!("{state:#x}"), kind = format_args!("{kind:#x}"),
+                    protect = format_args!("{protect:#x}"),
+                    "in-place reason-4 region"
+                );
+            }
+        }
+    }
     if seen <= 4 {
         tracing::info!(
             at = format_args!("{at:#x}"),
@@ -733,6 +790,21 @@ pub(crate) fn committed_whole(at: usize, len: usize) -> bool {
 /// Why [`committed_whole`] said no, since the start: placed, then 1 to 5
 /// for the reasons it names. For the memory line.
 pub(crate) static REFUSED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Bytes turned down by each reason in [`REFUSED`], and a VirtualQuery walk
+/// of the "not one region" ones (`VICTORY_INPLACE_WALK=1`): whether the
+/// span is contiguous in VA or holed, and the protections of each region.
+pub(crate) static REFUSED_BYTES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static WALK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static WALKED: AtomicU64 = AtomicU64::new(0);
+static WALK_SPAN: AtomicU64 = AtomicU64::new(0);
+static WALK_COMMITTED: AtomicU64 = AtomicU64::new(0);
+static WALK_REGIONS: AtomicU64 = AtomicU64::new(0);
+static WALK_HOLED: AtomicU64 = AtomicU64::new(0);
+
+fn walk() -> bool {
+    *WALK.get_or_init(|| std::env::var_os("VICTORY_INPLACE_WALK").is_some_and(|v| v == "1"))
+}
 
 fn hr<T>(result: &windows::core::Result<T>) -> String {
     match result {
