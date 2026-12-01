@@ -757,3 +757,44 @@ small-object cull cannot produce the requested 50%/25% steady draw counts,
 and even its 28% point is 1.5 fps. **10 fps is not reachable on this layer by
 culling small objects**; the next work must attack the fixed GPU compute,
 copy-back and preparation, not draw count.
+
+## Texture/card budget sweep: 4, 6 and 8 GB
+
+Series S profile at 960x540 (render scale 0.5), own-upscaler, trims on,
+captures off, no mip dropping, textures not placed in the PC, host RAM guard
+128 MiB, VRAM kill 11,180 MiB, `VICTORY_TEXTURES_IN_PC=0`,
+`VICTORY_TEXTURE_DROP_MIPS=0`. `VICTORY_TEXTURE_BUDGET_MB=B` and
+`VICTORY_VRAM_BUDGET_MB=B` for B = 4096, 6144, 8192: the host-copy budget
+and the card budget were moved together, so the card-side texture pool sits
+under the same B while buffers and targets come out of it. Title data on
+disk was untouched.
+
+| B (MiB) | shared spill peak | RSS peak | host textures peak | card in use peak | world start | stopped | world fps median (last 60 s) | max draws |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4,096 | 23,886 MB | 15.17 GiB | 2,852 MB | 10,807 MB | 165.5 s | 358 s | 0.87 (0.60) | 3,867 |
+| 6,144 | 23,304 MB | 15.42 GiB | 2,775 MB | 10,800 MB | 155.3 s | 311 s | 0.90 (0.50) | 7,037 |
+| 8,192 | 22,514 MB | 14.99 GiB | 2,755 MB | 10,801 MB | 149.6 s | 293 s | 0.96 (0.60) | 6,859 |
+
+All three runs reached the world (depth-prepass `f0c7efd2` first bind) and
+drew 3,867-7,037 in it. **None held 10 minutes**: the host-RAM guard fired
+at 107, 79 and 120 MiB (below 128) after 358, 311 and 293 s, i.e. 193, 156
+and 144 s into the world. No device loss. Swap used 6.0-8.1 GB.
+
+The spill barely moves: **23.9 -> 22.5 GB (-1.37 GB, -5.7%)** while the
+budget doubles from 4 to 8 GB. RSS stays 15.0-15.4 GiB in every case. The
+layer's own host textures stay at **2.8 GB, far under all three caps**, and
+the card's in-use stays **10.8 GB**: the cap starves the texture pool (the
+title's card memory already fills the budget) but does not reduce the
+title's card or shared memory. The shared spill is title memory, not
+texture residency. A larger budget lets more of the world stream (max draws
+3,867 -> 7,037 -> 6,859), but fps stays at 0.5-1.0 and the last minute is
+0.5-0.6 fps.
+
+Minimum VRAM: at the 8 GB cap the measured working set is **10.8 GiB on the
+card + 22.5 GiB shared = 33.3 GiB**. A 32 GB card is short; the minimum is a
+**36 GB-class card (34 GiB usable)** or larger, with headroom.
+
+Verdict: **revert the budget-as-memory-fix; keep no code change.** Bounding
+host/card texture residency does not stop the shared-memory wall; all three
+budgets die on the 128 MiB host guard, and the remaining 22.5 GiB is the
+title's working set. The budgets remain opt-in, not a 10-minute fix.
