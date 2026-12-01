@@ -798,3 +798,33 @@ Verdict: **revert the budget-as-memory-fix; keep no code change.** Bounding
 host/card texture residency does not stop the shared-memory wall; all three
 budgets die on the 128 MiB host guard, and the remaining 22.5 GiB is the
 title's working set. The budgets remain opt-in, not a 10-minute fix.
+
+## Four upstream items: audit and A/B (T17)
+
+Reference: **4,292 draws / 929.4 ms** (GPU 387.0, refresh 184.7,
+copy-back 208.8). The 4,292-draw frame was not repeatable in the current
+memory state: the same cull-2.5 profile's first world frame varied
+4,087-7,006 draws and 527-1,172 ms between runs. The closest A/B samples
+were cull 3.0 at **4,166 draws / 557.0 ms / 1.80 fps** (last 3,566 /
+552.2, GPU 262.2, back 135.2) and cull 2.9 at **4,087 / 977.0 ms /
+1.02 fps**. Protocol: 3 world frames >=4,000 draws, 128 MiB host guard,
+11,180 MiB VRAM kill, captures off. The run-to-run spread is larger than
+any change these items make.
+
+| item | state in this tree | A/B at the closest 4k frame | verdict |
+|---|---|---|---|
+| (a) `32a688ad` name length/hash | not here; cherry-picked and built | 3,946 / 711.6 ms, GPU 334.1, back 124.3; 3,947 / 527.4, GPU 276.3, back 93.5; no 4k accepted at cull 2.5 | **revert**: no number; it hashes ambient/ray names, not the `f0c7` mesh pair |
+| (b) `e46781c8` water tile slot / DS returns / LDS | already here: `85b56b990` `water_tile_append` (same container/program hash, one slot a lane), `ds_*_rtn_*` carry and `LdsOrder` in `lower.rs` | no port to A/B; existing fix default-on | **revert port**: already present |
+| (c) `7b26ecba` WC_BAR + `673151e3` let-go CBV copies | already here: `b364baa70`/`d871a99fd` `VICTORY_WC_BAR` (with `WC_BAR_MIN_KB`), `4349ab56e` `ExactStore` recycling | `VICTORY_WC_BAR=1`, cull 2.9: 3,436 / 1,172.1 ms, back **237.2 ms** (baseline ~4,087 / 977.0, reference back 208.8) | **revert port; leave WC_BAR off**: no gain |
+| (d) `f393a86d` overflow floor + `e8d6920d` 4/8 GB profile | not in this tree: `third_party/victory/.../windowup_floor.rs`, `commitline`, `Play-4GB-VRAM.cmd`; no `windowup` here | not applicable; T16 already measured the 4/6/8 GB caps | **revert/not applicable**: another tree; do not duplicate T16 |
+
+(a) also does not unblock the 41.8 ms pair: its `Name` table covers the
+ambient resolve/radiance/air/miss programs, and the mesh `f0c7` +
+pixel `7d85` pair is still only known by digest. `VICTORY_SHADER_NAMES`
+already names every compute container, so no new attribution came from it.
+
+Verdict: **revert all four as ports; keep no code change.** (b) and (c)
+are already in this tree, (a) moves no number, and (d) belongs to the
+launcher tree. The 4,292 A/B itself is not stable enough to attribute
+changes smaller than the 557-1,172 ms run spread; a replay/fixed-frame
+harness is needed before the next port.
