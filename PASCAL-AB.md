@@ -870,3 +870,40 @@ targets the `native/crates/vilocity-gpu` layout. None ported.
 
 Verdict: **keep (b) only**; (a) is blocked by unrelated histories, (c) was
 already present and stays off, and the do-not-port items are unchanged.
+
+## Mesh output cache: 0% hit rate, gate failed
+
+Prototype behind `VICTORY_MESH_CACHE=1` (256 MiB card cap): key the mesh
+dispatch on the pipeline, group count, layout, the mesh stage's user data,
+and the bytes/descriptor records of the root views and tables it reads; on
+a hit skip the mesh compute and draw the cached vertex/index/primitive
+rings; on a miss allocate a persistent card buffer, dispatch into it and
+keep it. Keys were tried three ways: descriptor record words, user data
+alone, and root-view bytes. All key variants keyed every dispatch (no
+`no_key`), so this is a key-stability result, not a lookup failure.
+
+Steady world, cull 3.0, 12 world frames, guards on, captures off:
+
+| run | world | hit rate | hits | misses | entries | cache MB | clears |
+|---|---|---:|---:|---:|---:|---:|---:|
+| cache-on 1 | 0.9 fps / 1,091.2 ms, 3,578 draws | **0.0%** | 0 | 9,705 | 1,207 | 111 | 4 |
+| cache-on 2 | 3,274 draws last | **0.0%** | 0 | 14,253 | 33 | 5 | 6 |
+| cache-on 3 | 3,505 draws last | **0.0%** | 0 | 12,734 | 2,115 | 169 | 4 |
+
+**(a) Hit rate: 0.0%.** Every dispatch missed; the cache never reused a
+single expansion. The title rewrites the input record, descriptor table
+record or user data every frame/dispatch even for static world geometry,
+so the bytes are not stable to key on. **(b) ms saved: 0** — no compute
+dispatch was ever skipped; the cache adds hashing and allocation work, and
+the best run (1,091 ms) is not faster than the 557 ms no-cache sample.
+**(c) Cache size/residency:** 111-169 MB of card buffers, 4-6 whole-cache
+clears at the 256 MB cap; card use stayed ~10.7 GB and host textures
+~1.4 GB, so the cache only consumed residency with no reuse.
+
+Gate: **under 50% hit rate (0.0%), so stop.** The output-ring cache is not
+worth the memory on this title; static geometry does not present a stable
+input record. Dynamic geometry was expected to miss, but static geometry
+missed too.
+
+Verdict: **revert the cache prototype; keep no code.** The stable binary
+(water-slots port, no cache) is restored; no game files touched.
