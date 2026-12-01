@@ -1069,3 +1069,65 @@ draw count moves more than a few percent) can be attributed; the earlier
 Verdict: **keep the harness, keep no optimisation.** All prior A/B verdicts
 below the noise floor are unproven and must be re-measured with a stable
 scene or a replay/fixed-frame harness before any port is judged.
+
+## Copy-back attribution: in-place reason 4 is holed, not one region
+
+**Correction first.** The 184.7 ms called "refresh" in Phase 0b is
+`SPLIT[6]+SPLIT[8]` (`host.rs:9526`): refresh of the host copies of **title
+memory** before submission (`shadow.rs Step::Refresh`, ~20,000 refreshes of
+~4,500 copies a frame, GetWriteWatch included). It is **not** the descriptor
+mirror. The mirror has `SYNCED[3]` (`descriptor.rs:903`), measured here at
+70.8-161.0 ms/frame with 416-1,051 changed pages and 573k-1.53M slots
+(58-137 ms asking, 5-12 ms reading/comparing, 6-10 ms making); the repo's
+~13 ms figure is for 230 pages, and a full 737,983-slot mirror cost 85-86 ms
+**once** (HEAP_WARM). Do not shrink the mirror to chase 184.7 ms. BAR-mapped
+card memory is also refuted (237 ms vs 208.8), and intercepting
+CreateCommittedResource/XMemVirtualAlloc is refuted: the title's CPU pages
+are never owned by the layer.
+
+One short world run (cull 2.5, 3 frames, guards on, captures off,
+`VICTORY_INPLACE=1 VICTORY_INPLACE_WALK=1`): 0.87 fps / 1,146.7 ms world,
+last frame 7,557 draws / 1,999.2 ms with **37.3 MB copy-back** (reference
+37.7 MB / 208.8 ms). The diagnostics only add logging.
+
+**(a) The 369 "not one region" buffers are holed.** The VirtualQuery walk
+followed 251 of them before the run ended: **1,080 MB span, only 153 MB
+committed (14%), 251/251 holed, ~11.9 regions each** (the walk capped at 12,
+so real region counts are at least that). Regions alternate committed 64 KiB
+`MEM_MAPPED / PAGE_READWRITE` pages (`state=0x1000 type=0x40000 protect=0x4`)
+with `MEM_RESERVE / MEM_PRIVATE / no-access` gaps up to 2 MB
+(`0x2000 / 0x20000 / 0x0`). Neighbouring 4 MiB spans are contiguous in VA
+but **not** "every page committed, one protection"; `OpenExistingHeapFromAddress1`
+cannot take them. Opening reason 4 in place would fail.
+
+**(b) Bytes by refusal class** (cumulative MiB, `[placed, not committed,
+not private/mapped, not read-write, not one region, query failed]`):
+`[0, 2,372, 0, 40, 1,080, 0]`. Already in place: **74 windows / 364 MB, 0
+title buffers** — no copy, refresh or copy-back for those. The per-frame
+37.3 MB is not classed by a counter; proportionally it is ~25 MB in the
+"not committed whole" class, ~11 MB in the scattered class and ~0.4 MB in
+the not-read-write class (an estimate, not a measurement). The only bytes
+a deferred route can actually fetch are the committed pages: 153 MB of the
+1,080 MB reason-4 span (14%), and the committed subset of reason 1 was not
+walked.
+
+**(c) Where the 208.8 ms goes.** `CARD_STATS[5]/[6]`: 133 fetch calls
+(7.4 MB) with **1.8 ms** of waits in the last frame (0.5-13.4 ms across
+frames). With `VICTORY_LATE_WAIT=1` (a second short diagnostic run), the
+settled line reports **title memory read 0.0 ms** in every settle; waits for
+the card in settles were 13.4-21.5 ms. So the copy-back number is **not** a
+D2H wait: it is CPU-side refresh/merge/copy work (preparing 427-509 ms, of
+which refreshes 247-318 ms and copies 57-395 ms) plus descriptor mirroring
+(70.8-161.0 ms), living on other threads. Removing copy-back would not show
+as a smaller settle wait; the two costs must not be added as if serialised.
+
+**Decision rule (written now, before any change):** the 369 do **not** carry
+>=50% of the bytes as committed pages and the span is **not** usable in VA,
+so **do not open them in place (route 2 is closed)**. Go to **deferred
+landing**: copy-back fetched on first observed read, 64 KiB pieces per range
+generation, with catch-up before a later flight overwrites; expected
+**208.8 -> 50-90 ms**. Do not budget that as a serial 158 ms saving.
+
+Verdict: **keep the opt-in walk diagnostics; keep no optimisation.** Route 2
+is rejected on evidence; deferred landing is the next route to build and
+measure, with this noise floor and the two-thread accounting above.
