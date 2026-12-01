@@ -907,3 +907,42 @@ missed too.
 
 Verdict: **revert the cache prototype; keep no code.** The stable binary
 (water-slots port, no cache) is restored; no game files touched.
+
+## Mesh output rings are view-dependent: T19 dead
+
+Before building any cache, the three rings of the depth-prepass mesh program
+(`f0c7efd2aceb2aaa`, pixel `7d85c9ca`) were captured as bound after the
+compute dispatch, four consecutive world frames, two runs. Diagnostic
+`VICTORY_RING_DUMP=1` put u0/u1/u2 in a CPU-mapped writeback buffer, waited
+for the previous frame's submissions (`settle_for_present`) and byte-compared
+consecutive captured frames; the code was then removed. Cull 3.0, guards on,
+captures off. Camera rotation: scripted key `L` (the stand-in pad's right
+stick, camera) held from 230 s to 330 s.
+
+| run | frames | ring | first diff | differing bytes | verdict |
+|---|---|---|---:|---:|---|
+| still | 1.77 fps / 566.0 ms, 8 world frames | u0 | 0 | 35,924 / 36,089 | differs |
+| still | | u1 | 4 | 7,623 | differs |
+| still | | u2 | – | 0 | identical |
+| rotating | 0.93 fps / 1,077.6 ms, 8 world frames | u0 | 0 | 14,323 / 36,089 | differs |
+| rotating | | u1 | 12,288 (then 4) | 51 (then 7,623) | differs |
+| rotating | | u2 | – | 0 | identical |
+
+Sample hashes (rotating, frames 4422 -> 4423): u0
+`c6bf8af4dc48523d` -> `6dbe047fae3d0c44`; u1
+`84629b040d53fdd8` -> `386949a214fd3b25`; u2
+`cbf29ce484222325` unchanged. A later pair (4424 -> 4426) was identical in
+all three rings, so this is not a broken capture or a stale read.
+
+**u0 changed first, at byte offset 0** — the vertex ring's first record. The
+mesh program bakes the world-to-clip transform into u0; u1 (corner indices)
+also moves; u2 (primitive/cull records) does not. The rings are therefore
+**view-dependent**: under camera motion u0 is never stable, and even with
+the camera still it varies as the world streams. T19's premise — static
+world geometry expands to the same bytes every frame — does not hold on
+this title.
+
+Verdict: **the output-ring cache is dead; stop T19.** This independently
+confirms the earlier 0.0% cache hit rate. The cache and the capture code
+were reverted; the stable water-slots binary is restored; no game files
+touched.
